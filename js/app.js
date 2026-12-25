@@ -201,7 +201,7 @@
                     // probe() takes a single tool; probeAll()/missingFrom() is the pair
                     // that answers "what is still needed". missingFrom returns tool
                     // NAMES, so pair each with the reason the UI shows the user.
-                    const results = await P.probeAll();
+                    const results = await P.probeAll(P.HOST_TOOLS);
                     this.missing = P.missingFrom(results).map(function (tool) {
                         let reason = '';
                         try { reason = P.requirementFor(tool).reason || ''; } catch (e) { /* unknown tool */ }
@@ -221,10 +221,6 @@
                 return this.missing.map(function (m) {
                     return m.tool + (m.reason ? ' (' + m.reason + ')' : '');
                 }).join(', ');
-            },
-
-            openProvision() {
-                root.dispatchEvent(new CustomEvent('hangar:provision', { detail: this.missing }));
             }
         });
     }

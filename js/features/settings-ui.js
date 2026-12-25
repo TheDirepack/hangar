@@ -777,7 +777,7 @@
                         notes.push('The distribution family could not be detected.');
                     }
                     try {
-                        info.tools = await D.provision.probeAll();
+                        info.tools = await D.provision.probeAll(D.provision.HOST_TOOLS);
                     } catch (e) {
                         info.tools = [];
                         // A partial probe still probed something, and the note has to
@@ -963,41 +963,6 @@
         '        raises it where the desktop can show it.',
         '      </div>',
         '      <template x-for="p in problemsFor(\'notifyOnFailure\')" :key="p">',
-        '        <div class="invalid-feedback d-block" x-text="p"></div>',
-        '      </template>',
-        '    </div>',
-
-        // --- updates ------------------------------------------------------
-        // Left empty by default: with no repository set, hangar makes no outbound
-        // requests of its own, which is the right default for a server tool.
-        '    <div class="mb-3">',
-        '      <label class="form-label" for="hangar-update-repo">Update repository</label>',
-        '      <input class="form-control form-control-sm" id="hangar-update-repo" type="text"',
-        '             placeholder="owner/name" spellcheck="false" autocomplete="off"',
-        '             x-model="form.updateRepo" @input="touched()"',
-        '             :class="hasProblem(\'updateRepo\') ? \'is-invalid\' : \'\'"',
-        '             :aria-invalid="hasProblem(\'updateRepo\') ? \'true\' : \'false\'"',
-        '             aria-describedby="hangar-update-repo-help">',
-        '      <div class="form-text" id="hangar-update-repo-help">',
-        '        The GitHub repository hangar checks for new releases. Leave empty to',
-        '        disable update checks entirely — hangar will not contact GitHub at all.',
-        '      </div>',
-        '      <template x-for="p in problemsFor(\'updateRepo\')" :key="p">',
-        '        <div class="invalid-feedback d-block" x-text="p"></div>',
-        '      </template>',
-        '    </div>',
-
-        '    <div class="form-check mb-3">',
-        '      <input class="form-check-input" id="hangar-update-startup" type="checkbox"',
-        '             x-model="form.updateCheckOnStartup" @change="touched()"',
-        '             :disabled="!form.updateRepo"',
-        '             aria-describedby="hangar-update-startup-help">',
-        '      <label class="form-check-label" for="hangar-update-startup">',
-        '        Check for updates when the page opens</label>',
-        '      <div class="form-text" id="hangar-update-startup-help">',
-        '        Only checks; it never installs anything without you confirming.',
-        '      </div>',
-        '      <template x-for="p in problemsFor(\'updateCheckOnStartup\')" :key="p">',
         '        <div class="invalid-feedback d-block" x-text="p"></div>',
         '      </template>',
         '    </div>',

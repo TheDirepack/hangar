@@ -49,6 +49,9 @@
     // on both and minimal server images often ship neither — leaving the user to
     // discover it only when an update fails halfway.
     const TOOLS = ['restic', 'rclone', 'fuse3', 'rear', 'libvirt', 'unzip', 'curl'];
+    // What this host provides. The others belong to features that are off, so
+    // nothing reports them as missing.
+    const HOST_TOOLS = ['restic', 'rclone', 'fuse3'];
 
     const REQUIREMENTS = {
         restic: {
@@ -787,7 +790,7 @@
     }
 
     const HangarProvision = {
-        FAMILIES, TOOLS, METHOD, REQUIREMENTS, EPEL_ONLY, EPEL_PACKAGE, PACKAGE_MANAGER, BINARY_RELEASE, RECOMMENDED_VERSION, PK,
+        FAMILIES, TOOLS, HOST_TOOLS, METHOD, REQUIREMENTS, EPEL_ONLY, EPEL_PACKAGE, PACKAGE_MANAGER, BINARY_RELEASE, RECOMMENDED_VERSION, PK,
         packageManagerFor, manualCommand, packageKitPackageFor, packageKitCommand,
         manualInstructions,
         parseVersion, formatVersion, compareVersions, meetsMinimum,
