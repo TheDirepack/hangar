@@ -15,4 +15,4 @@ RandomizedDelaySec=0
 AccuracySec=1s
 
 [Install]
-WantedBy=timers.target
+WantedBy=nas-protected-services.target
