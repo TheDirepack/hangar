@@ -11,7 +11,10 @@
         { id: 'repos',     label: 'Repositories' },
         { id: 'jobs',      label: 'Jobs' },
         { id: 'logbook',   label: 'Logbook' },
-        { id: 'recovery',  label: 'Recovery' },
+        // Rescue images are off: the host cannot build and boot one. To turn them
+        // on, add this tab, html/modals/recovery.html in boot.js and the tools in
+        // HOST_TOOLS of core/provision.js.
+        // { id: 'recovery',  label: 'Recovery' },
         { id: 'settings',  label: 'Settings' }
     ];
 

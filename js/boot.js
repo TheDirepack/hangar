@@ -8,7 +8,6 @@
         'html/modals/rclone-remote.html',
         'html/modals/job-edit.html',
         'html/modals/restore.html',
-        'html/modals/recovery.html',
         'html/modals/password.html',
         'html/modals/fspicker.html'
     ];
