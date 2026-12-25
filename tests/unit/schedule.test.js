@@ -456,8 +456,8 @@ test('renderTimer sets Persistent=true by default so a missed run still fires', 
     assert.ok(S.renderTimer(NIGHTLY).includes('\nPersistent=true\n'));
 });
 
-test('renderTimer installs into timers.target', () => {
-    assert.ok(S.renderTimer(NIGHTLY).endsWith('[Install]\nWantedBy=timers.target\n'));
+test('renderTimer installs into the target of the unlocked host', () => {
+    assert.ok(S.renderTimer(NIGHTLY).endsWith('[Install]\nWantedBy=nas-protected-services.target\n'));
 });
 
 test('renderTimer names the matching service explicitly', () => {
@@ -594,7 +594,8 @@ test('the module has no ES module syntax and confines cockpit to the guarded lay
     const lines = src.split('\n').filter((l) => l.indexOf('cockpit') >= 0 && l.trim().indexOf('//') !== 0);
     assert.deepEqual(lines.map((l) => l.trim()), [
         "return typeof cockpit !== 'undefined' && !!cockpit && typeof cockpit.dbus === 'function';",
-        "return available() ? cockpit.dbus(SYSTEMD, { superuser: 'require' }) : null;"
+        "return available() ? cockpit.dbus(SYSTEMD, { superuser: 'require' }) : null;",
+        "return cockpit.spawn(argv, { superuser: 'require', err: 'message' });"
     ]);
 });
 
@@ -1239,4 +1240,32 @@ test('a job name cannot join the next line of its unit file to itself', () => {
     assert.equal(sentence('C:\\data\\'), 'Description=hangar backup: C:\\data');
     assert.equal(sentence('\\ \\'), 'Description=hangar backup: j');
     assert.ok(!sentence('x'.repeat(159) + '\\y').endsWith('\\'), 'cutting the name leaves one at the end');
+});
+
+// ---- enabling without /etc/systemd/system ------------------------------
+
+test('enable and disable make and remove the link that [Install] describes', async () => {
+    const calls = [];
+    globalThis.cockpit = {
+        spawn: (argv, opts) => { calls.push(argv); assert.equal(opts.superuser, 'require'); return Promise.resolve(''); },
+        dbus: () => ({ call: (path, iface, method) => { calls.push([method]); return Promise.resolve([]); } })
+    };
+    try {
+        const wants = S.UNIT_DIR + '/' + S.WANTED_BY + '.wants';
+        await S.enable('nightly');
+        assert.deepEqual(calls, [
+            ['install', '-d', '-m', '0755', wants],
+            ['ln', '-sfn', '../hangar-backup@nightly.timer', wants + '/hangar-backup@nightly.timer'],
+            ['Reload']
+        ]);
+        calls.length = 0;
+        await S.disable('nightly');
+        assert.deepEqual(calls, [['rm', '-f', '--', wants + '/hangar-backup@nightly.timer'], ['Reload']]);
+    } finally { delete globalThis.cockpit; }
+});
+
+test('a unit that the target wants is enabled, whatever its file state', () => {
+    const state = (wantedBy) => S.normalizeUnitState({ UnitFileState: 'disabled', WantedBy: { t: 'as', v: wantedBy } }, {}).enabled;
+    assert.equal(state([S.WANTED_BY]), true);
+    assert.equal(state([]), false);
 });

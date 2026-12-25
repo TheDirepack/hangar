@@ -68,7 +68,9 @@
     const MODAL_ID = 'hangar-job-edit';
     const EDIT_EVENT = 'hangar:job-edit';
 
-    const UNIT_DIR = '/etc/systemd/system';
+    // schedule.js owns the directory, because it also makes the link that enables a unit.
+    const UNIT_DIR = (root.HangarSchedule || (typeof require === 'function'
+        ? require('../core/schedule.js') : {})).UNIT_DIR;
 
     // Shorthands are systemd's own (schedule.js SHORTHAND), so describeSchedule()
     // explains them without hangar owning a second calendar vocabulary.

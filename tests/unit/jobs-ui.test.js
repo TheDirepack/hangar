@@ -1338,8 +1338,8 @@ test('a saved job writes its definition and both units, then enables the timer',
         await c.save(jobToFormState(sampleJob()));
         assert.equal(c.failure, null, c.failure && c.failure.message);
         assert.deepEqual(writes, [
-            ['write', '/etc/systemd/system/hangar-backup@nightly.service'],
-            ['write', '/etc/systemd/system/hangar-backup@nightly.timer']
+            ['write', '/etc/hangar/units/hangar-backup@nightly.service'],
+            ['write', '/etc/hangar/units/hangar-backup@nightly.timer']
         ]);
         const names = calls.map((x) => x[0]);
         assert.ok(names.indexOf('writeJob') >= 0);
@@ -1422,8 +1422,8 @@ test('deleting removes the job definition before the units, so a stale unit cann
         assert.equal(c.failure, null, c.failure && c.failure.message);
         assert.deepEqual(writes, [
             ['remove', '/etc/hangar/jobs/nightly.json'],
-            ['remove', '/etc/systemd/system/hangar-backup@nightly.timer'],
-            ['remove', '/etc/systemd/system/hangar-backup@nightly.service']
+            ['remove', '/etc/hangar/units/hangar-backup@nightly.timer'],
+            ['remove', '/etc/hangar/units/hangar-backup@nightly.service']
         ]);
     });
 });
@@ -1433,7 +1433,7 @@ test('a delete that half fails says so instead of pretending it worked', async (
     world.cockpit = {
         file: (path) => ({
             replace: async () => {
-                if (path.indexOf('systemd') >= 0) throw hangarError('GENERIC', 'read-only file system');
+                if (path.indexOf('/units/') >= 0) throw hangarError('GENERIC', 'read-only file system');
             }
         })
     };
