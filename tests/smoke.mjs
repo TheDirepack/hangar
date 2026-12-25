@@ -101,7 +101,9 @@ function walkHtml(dir) {
 }
 
 const VENDOR = new Set(['js/alpine.min.js', 'js/bootstrap.bundle.min.js']);
-const modules = walk('js').filter((m) => !VENDOR.has(m));
+// Kept for merges with upstream, and not loaded: the host installs the tools.
+const UNUSED = new Set(['js/features/provision-ui.js']);
+const modules = walk('js').filter((m) => !VENDOR.has(m) && !UNUSED.has(m));
 
 for (const m of modules) {
     const text = read(m);

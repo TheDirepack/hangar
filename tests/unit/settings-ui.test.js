@@ -1472,7 +1472,7 @@ test('every button has a type and a name a screen reader can announce', () => {
 
 test('every input the screen owns is bound to a label', () => {
     const inputs = [...UI.TEMPLATE.matchAll(/<input\b([^>]*)>/g)].map((m) => m[1]);
-    assert.ok(inputs.length >= 5, 'expected every setting to have an input');
+    assert.ok(inputs.length >= 3, 'expected every setting to have an input');
     inputs.forEach((attrs) => {
         const id = /id="([^"]+)"/.exec(attrs);
         assert.ok(id, 'an input has no id, so no label can point at it: ' + attrs);

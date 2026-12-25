@@ -365,3 +365,14 @@ test('init lifts the startup gate even when HangarConfig is unavailable', async 
         }
     }
 });
+
+test('the page asks for no update and offers no installer', () => {
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const read = (f) => fs.readFileSync(path.join(__dirname, '../..', f), 'utf8');
+    const defaults = require('../../js/core/config.js').mergeGlobal(null);
+    assert.equal(defaults.updateRepo, '');
+    assert.equal(defaults.updateCheckOnStartup, false);
+    assert.doesNotMatch(read('js/boot.js'), /modals\/(provision|update)\.html/);
+    assert.doesNotMatch(read('index.html'), /openProvision|onBadgeClick/);
+});

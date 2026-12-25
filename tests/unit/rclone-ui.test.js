@@ -495,7 +495,7 @@ test('createdDetail carries the name, the provider and the rclone backend', () =
 test('the missing-rclone message offers installation rather than a shell command', () => {
     const m = Ui.missingRcloneMessage();
     assert.match(m.title, /rclone is not installed/i);
-    assert.equal(m.actionLabel, 'Install rclone');
+    assert.match(m.text, /system has to provide it/);
     // hangar never names a package manager: six distro families, three tools.
     assert.ok(!/dnf|apt|zypper|pacman/i.test(m.title + m.text));
 });
@@ -562,15 +562,11 @@ test('open tolerates being handed no detail at all', async () => {
     });
 });
 
-test('an absent rclone is reported, and installing it is offered through hangar', async () => {
+test('an absent rclone is reported', async () => {
     await withStubs([[Prov, 'probe', () => Promise.resolve({ present: false, ok: false })]], async () => {
-        await withEvents(async (seen) => {
-            const c = Ui.hangarRcloneUi();
-            await c.open({});
-            assert.equal(c.missing(), true);
-            assert.equal(c.installRclone(), true);
-            assert.deepEqual(seen, [{ type: 'hangar:provision', detail: ['rclone'] }]);
-        });
+        const c = Ui.hangarRcloneUi();
+        await c.open({});
+        assert.equal(c.missing(), true);
     });
 });
 

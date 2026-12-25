@@ -45,12 +45,9 @@
         // refresh on its own; the Measure now button always works.
         repoSizeMaxAgeHours: 24,
         notifyOnFailure: true,
-        // Self-update. This is hangar's own upstream, so a fresh install can offer
-        // updates without being configured first. Note the consequence: the plugin
-        // contacts api.github.com once on page load. Clearing this field disables
-        // update checking entirely and stops all outbound requests.
-        updateRepo: 'ismetozalp/hangar',
-        updateCheckOnStartup: true
+        // The host installs and updates hangar, so it never asks GitHub.
+        updateRepo: '',
+        updateCheckOnStartup: false
     };
 
     // Pure: merge stored settings over defaults, dropping unknown keys so a config

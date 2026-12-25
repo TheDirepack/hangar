@@ -82,7 +82,6 @@
     // Reported separately from EVENT_CREATED: nothing was created, and a screen
     // that reacted to this by adding a remote to its list would show a duplicate.
     const EVENT_RECONNECTED = 'hangar:rclone-remote-reconnected';
-    const EVENT_PROVISION = 'hangar:provision';
 
     // The two things this dialog does. `reconnect` targets a remote that already
     // exists, so it asks neither for a provider nor for a name — both are read
@@ -93,11 +92,6 @@
         const o = (detail && typeof detail === 'object') ? detail : {};
         return trimmed(o.reauthorize) !== '' ? MODE.RECONNECT : MODE.CREATE;
     }
-
-    // What hangar asks its own provisioner to install when rclone is absent. The
-    // wizard never names a package manager — that is provision.js's job across
-    // six distro families.
-    const PROVISION_TOOLS = ['rclone'];
 
     const MODAL_ID = 'hangar-rclone-remote';
 
@@ -555,12 +549,11 @@
     const MISSING_RCLONE = {
         title: 'rclone is not installed on this host',
         text: 'rclone is what actually talks to the cloud service — restic runs it for every ' +
-            'backup to this destination. Hangar can install it for you.',
-        actionLabel: 'Install rclone'
+            'backup to this destination. The system has to provide it.'
     };
 
     function missingRcloneMessage() {
-        return { title: MISSING_RCLONE.title, text: MISSING_RCLONE.text, actionLabel: MISSING_RCLONE.actionLabel };
+        return { title: MISSING_RCLONE.title, text: MISSING_RCLONE.text };
     }
 
     function scrub(text) {
@@ -778,12 +771,6 @@
                     this.rclone = { checked: true, present: true };
                 }
                 return this.rclone;
-            },
-
-            // hangar installs its own prerequisites; it never tells the user to run
-            // a package manager. provision-ui.js owns the whole flow.
-            installRclone() {
-                return dispatch(EVENT_PROVISION, PROVISION_TOOLS.slice());
             },
 
             missing() {
@@ -1156,7 +1143,7 @@
     root.hangarRcloneUi = hangarRcloneUi;
 
     const HangarRcloneUi = {
-        EVENT_OPEN, EVENT_CREATED, EVENT_RECONNECTED, EVENT_PROVISION, PROVISION_TOOLS, MODAL_ID,
+        EVENT_OPEN, EVENT_CREATED, EVENT_RECONNECTED, MODAL_ID,
         GROUPS, STEP_LABEL, WHY_HEADLESS, MODE, VERIFY,
         providerGroups, groupIdFor, externalSetupFor, providerCard, modeOf,
         stepLabel, stepsFor, stepIndex, nextStep, prevStep,

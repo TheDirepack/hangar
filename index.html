@@ -53,32 +53,21 @@
         <span x-show="ready && missing.length" class="badge text-bg-warning"
               x-text="missing.length + ' tool(s) missing'"></span>
 
-        <!-- One control with two jobs, like explorer's: it checks for an update when
-             there is nothing to install, and opens the installer when there is. A
-             separate "check" button would sit unused almost always.
-             A real <button>, not a clickable <span>, so it is keyboard-reachable. -->
-        <button type="button"
-                :class="badgeClass()"
-                x-show="installedVersion || update.checking || update.error"
-                :disabled="update.checking"
-                @click="onBadgeClick(settings)"
-                :title="badgeTitle()"
-                :aria-label="badgeTitle()"
-                x-text="updateBadgeLabel()"></button>
+        <span class="text-secondary small" x-show="installedVersion"
+              x-text="'v' + installedVersion"></span>
     </div>
 
     <!-- Body ------------------------------------------------------------ -->
     <div class="hangar-body">
 
-        <!-- Prerequisites gate: hangar installs what it needs rather than telling
-             the user to run a package manager. Shown until restic is present. -->
+        <!-- The host provides the tools. A missing one is a fault of its
+             configuration, which this page can only report. -->
         <div x-show="ready && missing.length" class="alert alert-warning">
             <div class="d-flex align-items-center gap-3">
                 <div class="flex-grow-1">
-                    <strong>Some tools are not installed yet.</strong>
+                    <strong>The system does not provide some tools.</strong>
                     <div class="small" x-text="missingSummary()"></div>
                 </div>
-                <button class="btn btn-sm btn-primary" @click="openProvision()">Install</button>
             </div>
         </div>
 
@@ -162,7 +151,6 @@
 <script src="js/features/jobs-ui.js"></script>
 <script src="js/features/logbook-ui.js"></script>
 <script src="js/features/recovery-ui.js"></script>
-<script src="js/features/provision-ui.js"></script>
 <script src="js/features/settings-ui.js"></script>
 <script src="js/features/update.js"></script>
 
