@@ -88,7 +88,6 @@ DAY = 86400
 GIB = 1 << 30
 SMALLEST = 100 << 20
 CODE_SECONDS = 600
-ANSWER_SECONDS = 30           # how long a server may take to start
 LOCK_FRESH = 35 * 60          # restic renews its lock every five minutes
 REVIEW_EVERY = 6 * 3600
 MAX_MESSAGE = 4096
@@ -1575,16 +1574,10 @@ def invite(params):
 
 def wait_for(address, port, cert):
     """Until the server answers, and it is ours: the port may belong to something else."""
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
-    until = time.monotonic() + ANSWER_SECONDS
-    while time.monotonic() < until:
+    for _ in range(50):
         try:
-            # The socket takes the connection even when the server behind it cannot start.
-            with socket.create_connection((address, port), timeout=5) as plain, \
-                    context.wrap_socket(plain, server_hostname=address) as tls:
-                found = tls.getpeercert(True)
-            if hashlib.sha256(found).digest() == cert_digest(cert):
+            found = ssl.get_server_certificate((address, port))
+            if cert_digest(found) == cert_digest(cert):
                 return
             break
         except (OSError, ValueError):
