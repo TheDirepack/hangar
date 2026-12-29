@@ -61,6 +61,11 @@ RUNTIME_ROOT = os.environ.get("HANGAR_RUNTIME_ROOT", "/run")
 UNIT_DIR = os.environ.get("HANGAR_UNIT_DIR", "/etc/systemd/system")
 HELPER = os.environ.get("HANGAR_BUDDY_HELPER", "/usr/libexec/hangar/hangar-buddy")
 PORT = int(os.environ.get("HANGAR_BUDDY_PORT", "28420"))
+# For a host that decides them, in this file: the switch while the settings say
+# nothing, and the folder with a link to each timer that starts by itself, where
+# systemctl cannot enable one.
+SWITCH_DEFAULT = False
+WANTS_DIR = os.environ.get("HANGAR_WANTS_DIR", "")
 
 BUDDY_DIR = os.path.join(CONF_DIR, "buddy")
 REPO_DIR = os.path.join(CONF_DIR, "repos")
@@ -192,9 +197,9 @@ def enabled():
     """The switch. A settings file that cannot be read is not permission."""
     path = os.path.join(CONF_DIR, "config.json")
     try:
-        return read_json(path).get("buddyBackup") is True
+        return read_json(path).get("buddyBackup", SWITCH_DEFAULT) is True
     except FileNotFoundError:
-        return False
+        return SWITCH_DEFAULT
     except (OSError, ValueError) as e:
         raise Problem("Hangar's settings in %s cannot be read: %s" % (path, e))
 
@@ -1113,6 +1118,32 @@ def jobs_for(repos):
     return out
 
 
+def timer_enabled(name):
+    if WANTS_DIR:
+        return os.path.lexists(os.path.join(WANTS_DIR, name))
+    return systemctl("is-enabled", "--quiet", name).returncode == 0
+
+
+def enable_timer(name):
+    if not WANTS_DIR:
+        systemctl("enable", "--now", name)
+        return
+    os.makedirs(WANTS_DIR, mode=0o755, exist_ok=True)
+    remove(os.path.join(WANTS_DIR, name))
+    os.symlink("../" + name, os.path.join(WANTS_DIR, name))
+    systemctl("daemon-reload")
+    systemctl("start", name)
+
+
+def disable_timer(name):
+    if not WANTS_DIR:
+        systemctl("disable", "--now", name)
+        return
+    remove(os.path.join(WANTS_DIR, name))
+    systemctl("daemon-reload")
+    systemctl("stop", name)
+
+
 def sending(on):
     """Pause the timers of the jobs that go to a buddy, and start the same ones again."""
     path = os.path.join(STATE_DIR, "paused-jobs")
@@ -1123,16 +1154,15 @@ def sending(on):
             paused = set(fh.read().split())
         for jid, job in jobs_for(buddy_repos()).items():
             if jid in paused and job.get("enabled") is not False:
-                systemctl("enable", "--now", "hangar-backup@%s.timer" % jid)
+                enable_timer("hangar-backup@%s.timer" % jid)
         remove(path)
         return
-    jobs = [j for j in jobs_for(buddy_repos())
-            if systemctl("is-enabled", "--quiet", "hangar-backup@%s.timer" % j).returncode == 0]
+    jobs = [j for j in jobs_for(buddy_repos()) if timer_enabled("hangar-backup@%s.timer" % j)]
     for jid in jobs_for(buddy_repos()):
         systemctl("stop", "hangar-backup@%s.service" % jid)
     if jobs:
         for jid in jobs:
-            systemctl("disable", "--now", "hangar-backup@%s.timer" % jid)
+            disable_timer("hangar-backup@%s.timer" % jid)
         os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
         write_file(path, "\n".join(jobs) + "\n")
 
