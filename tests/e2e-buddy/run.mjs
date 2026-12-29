@@ -267,6 +267,19 @@ P`);
         equal(snapshots(), before, 'snapshots');
     });
 
+    await step('the server cannot start: a new code ends with the reason, and it all works again after that', async () => {
+        const dir = '/run/systemd/system/hangar-buddy-server.service.d';
+        sh('keeper', `mkdir -p ${dir} && printf '[Service]\\nExecStartPre=/bin/false\\n' > ${dir}/broken.conf &&
+            systemctl daemon-reload && systemctl stop hangar-buddy-server.service`);
+        const r = on('keeper', `timeout 60 ${HELPER} invite`, JSON.stringify({ name: 'Mia' }));
+        equal(r.status, 1, 'exit code of invite');
+        assert(/does not answer|cannot listen/.test(r.stderr), r.stderr);
+        sh('keeper', `rm -r ${dir} && systemctl daemon-reload && systemctl reset-failed 'hangar-buddy-*'`);
+        helper('keeper', 'apply');
+        await until('the buddy can come in again', () => helper('sender', 'peer buddy-keeper').reachable === true);
+        equal(snapshots(), before, 'snapshots');
+    });
+
     await step('the place is full: refused, reported on both sides, and the history stays', async () => {
         // Large enough that the few uploads restic runs side by side are a small part.
         const limit = 700 << 20;

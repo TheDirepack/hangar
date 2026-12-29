@@ -46,6 +46,7 @@ import pwd
 import re
 import secrets
 import shutil
+import signal
 import socket
 import ssl
 import stat
@@ -88,6 +89,9 @@ DAY = 86400
 GIB = 1 << 30
 SMALLEST = 100 << 20
 CODE_SECONDS = 600
+ANSWER_SECONDS = 30           # for the server to answer once it is asked
+STARTING_SECONDS = 300        # and while it looks through a large place first
+REQUEST_SECONDS = 30          # for one request to another machine, all of it
 LOCK_FRESH = 35 * 60          # restic renews its lock every five minutes
 REVIEW_EVERY = 6 * 3600
 MAX_MESSAGE = 4096
@@ -767,10 +771,31 @@ def put_back(h, p):
 # ---- systemd -------------------------------------------------------------------------
 
 
-def run(argv, problem=None):
+@contextlib.contextmanager
+def within(seconds):
+    """End what is inside with a TimeoutError, however it spends the time.
+
+    The timeout of a socket is for one read, so an answer that comes byte by byte
+    would never meet it. Not to be nested.
+    """
+    def ring(_signum, _frame):
+        raise TimeoutError("no answer within %g seconds" % seconds)
+
+    before = signal.signal(signal.SIGALRM, ring)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, before)
+
+
+def run(argv, problem=None, seconds=60):
     try:
         res = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             universal_newlines=True)
+                             universal_newlines=True, timeout=seconds)
+    except subprocess.TimeoutExpired:
+        res = subprocess.CompletedProcess(argv, 124, "", "no answer within %d seconds" % seconds)
     except OSError as e:
         res = subprocess.CompletedProcess(argv, 127, "", str(e))
     if res.returncode != 0 and problem:
@@ -779,11 +804,16 @@ def run(argv, problem=None):
 
 
 def systemctl(*args, problem=None):
-    return run(["systemctl"] + list(args), problem)
+    # systemd has a limit of its own for every unit that starts or stops.
+    return run(["systemctl"] + list(args), problem, None)
 
 
 def active(unit):
     return systemctl("is-active", "--quiet", unit).returncode == 0
+
+
+def starting(unit):
+    return systemctl("is-active", unit).stdout.strip() == "activating"
 
 
 def server_dir():
@@ -1574,14 +1604,32 @@ def invite(params):
 
 def wait_for(address, port, cert):
     """Until the server answers, and it is ours: the port may belong to something else."""
-    for _ in range(50):
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE             # the comparison below is the check
+    begin, taken = time.monotonic(), False
+    since = begin
+    while True:
+        now = time.monotonic()
+        if taken and now - begin < STARTING_SECONDS and starting(SERVER + ".service"):
+            since = now             # its time to answer begins when it has started
+        if now - since >= (ANSWER_SECONDS if taken else 5):
+            break
         try:
-            found = ssl.get_server_certificate((address, port))
-            if cert_digest(found) == cert_digest(cert):
+            with within(5), socket.create_connection((address, port), timeout=5) as plain:
+                # systemd takes the connection, also when the server behind it cannot start.
+                taken = True
+                with context.wrap_socket(plain) as tls:
+                    found = tls.getpeercert(binary_form=True)
+            if hashlib.sha256(found).digest() == cert_digest(cert):
                 return
+            taken = False
             break
         except (OSError, ValueError):
             time.sleep(0.1)
+    if taken:
+        raise Problem("The server for the copies does not answer. The journal of %s.service on this "
+                      "machine says why." % SERVER)
     raise Problem("This machine cannot listen on %s port %d. Is the address one of its own, "
                   "and the port free?" % (address, port))
 
@@ -1678,6 +1726,17 @@ def ask(method, address, port, path, user, password, body=None, pin=None, ca=Non
     context.minimum_version = ssl.TLSVersion.TLSv1_3
     conn = http.client.HTTPSConnection(address, port, timeout=10, context=context)
     try:
+        return exchange(conn, method, path, user, password, body, pin)
+    except ssl.SSLError as e:
+        raise Problem("There is no secure connection to %s: %s" % (address, e.reason or e))
+    except (OSError, http.client.HTTPException) as e:
+        raise Unreachable("%s does not answer on port %d. (%s)" % (address, port, e))
+    finally:
+        conn.close()
+
+
+def exchange(conn, method, path, user, password, body, pin):
+    with within(REQUEST_SECONDS):
         conn.connect()
         if pin and not secrets.compare_digest(
                 hashlib.sha256(conn.sock.getpeercert(binary_form=True)).digest(), pin):
@@ -1686,12 +1745,6 @@ def ask(method, address, port, path, user, password, body=None, pin=None, ca=Non
         conn.request(method, path, body=body, headers={"Authorization": "Basic " + login})
         res = conn.getresponse()
         return res.status, res.read(1 << 16)
-    except ssl.SSLError as e:
-        raise Problem("There is no secure connection to %s: %s" % (address, e.reason or e))
-    except (OSError, http.client.HTTPException) as e:
-        raise Unreachable("%s does not answer on port %d. (%s)" % (address, port, e))
-    finally:
-        conn.close()
 
 
 class Unreachable(Problem):

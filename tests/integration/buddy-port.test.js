@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const net = require('node:net');
 const tls = require('node:tls');
-const { addRepo, hosts, pair, request, restic, skip } = require('./buddy-hosts.js');
+const { addRepo, hosts, pair, request, restic, setUp, skip } = require('./buddy-hosts.js');
 
 // Sends raw bytes over TLS and returns everything that comes back.
 function raw(port, text, wait = 1500) {
@@ -75,4 +75,71 @@ test('a pause and an unpairing work at once, and only for that buddy', { skip },
     assert.equal(await status(a.repo), 200);
     k.buddy(['remove', a.id], { data: 'delete' });
     assert.deepEqual([await status(a.repo), await status(b.repo)], [401, 200]);
+}));
+
+// The other end runs in a thread of the same process: python() blocks this one.
+const PEER = `
+import socket, ssl, threading
+tune = m["wait_for"].__globals__.update
+def peer(serve):
+    s = socket.create_server(("127.0.0.1", 0)); kept = []
+    def loop():
+        while True:
+            c = s.accept()[0]; kept.append(c)
+            threading.Thread(target=serve, args=(c,), daemon=True).start()
+    threading.Thread(target=loop, daemon=True).start()
+    return s.getsockname()[1]
+def seconds(fn, *args, **kw):
+    begin = time.monotonic()
+    try: fn(*args, **kw); said = "nothing"
+    except m["Problem"] as e: said = str(e)
+    return [round(time.monotonic() - begin, 1), said]
+host = json.load(open(m["CONF_DIR"] + "/buddy/_host.json"))
+import tempfile
+pem = tempfile.NamedTemporaryFile("w"); pem.write(host["tlsCert"] + host["tlsKey"]); pem.flush()
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); context.load_cert_chain(pem.name)
+`;
+
+test('a server that cannot start ends the waiting with an error, one that is still starting does not', { skip },
+    () => hosts(async (k) => {
+        setUp(k);
+        // As systemd does it: the socket takes the connection, and nothing ever answers.
+        const [dead, stuck, slow, free] = JSON.parse(k.python(PEER + `
+port = peer(lambda c: None)
+tune(ANSWER_SECONDS=1)
+out = [seconds(m["wait_for"], "127.0.0.1", port, host["tlsCert"])]
+tune(starting=lambda unit: True, STARTING_SECONDS=7)
+out.append(seconds(m["wait_for"], "127.0.0.1", port, host["tlsCert"]))
+# One that answers a moment after it has started, later than a dead one is given.
+begin = time.monotonic()
+def late(c):
+    if time.monotonic() - begin < 7: return
+    try: context.wrap_socket(c, server_side=True).recv(1)
+    except OSError: pass
+tune(starting=lambda unit: time.monotonic() - begin < 6, ANSWER_SECONDS=6)
+out.append(seconds(m["wait_for"], "127.0.0.1", peer(late), host["tlsCert"]))
+s = socket.create_server(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
+out.append(seconds(m["wait_for"], "127.0.0.1", port, host["tlsCert"]))
+print(json.dumps(out))`));
+        assert.match(dead[1], /does not answer. The journal of hangar-buddy-server/);
+        assert.ok(dead[0] < 7, 'waited ' + dead[0]);
+        assert.match(stuck[1], /does not answer/);
+        assert.ok(stuck[0] >= 7 && stuck[0] < 15, 'waited ' + stuck[0]);
+        assert.equal(slow[1], 'nothing');
+        assert.match(free[1], /cannot listen on 127.0.0.1/);
+        assert.ok(free[0] < 7, 'waited ' + free[0]);
+    }));
+
+test('a machine that answers byte by byte cannot hold a request for ever', { skip }, () => hosts(async (k) => {
+    setUp(k);
+    const [took, said] = JSON.parse(k.python(PEER + `
+def drip(c):
+    try:
+        tls = context.wrap_socket(c, server_side=True); tls.recv(4096)
+        for b in b"HTTP/1.1 200 OK\\r\\nX: " + b"x" * 1000: tls.send(bytes([b])); time.sleep(0.1)
+    except OSError: pass
+tune(REQUEST_SECONDS=2)
+print(json.dumps(seconds(m["ask"], "GET", "127.0.0.1", peer(drip), "/pair/config", "pair", "x", pin=m["cert_digest"](host["tlsCert"]))))`));
+    assert.match(said, /does not answer on port \d+. \(no answer within 2 seconds\)/);
+    assert.ok(took >= 2 && took < 5, 'waited ' + took);
 }));
