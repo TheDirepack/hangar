@@ -17,8 +17,12 @@ test('only true is on, in the page and in the helper alike', () => {
     assert.equal(B.isLocked({ buddyBackupLocked: true }), true);
     assert.equal(B.isOn(null), false);
     const root = path.join(__dirname, '..', '..');
-    for (const f of ['hangar-buddy', 'hangar-run'])
-        assert.match(fs.readFileSync(path.join(root, 'libexec', f), 'utf8'), /get\("buddyBackup"\) is (not )?True/, f);
+    // Settings that say nothing mean off as well. Only a host may change that, in the file.
+    for (const f of ['hangar-buddy', 'hangar-run']) {
+        const source = fs.readFileSync(path.join(root, 'libexec', f), 'utf8');
+        assert.match(source, /get\("buddyBackup", [A-Z]+_DEFAULT\) is (not )?True/, f);
+        assert.match(source, /^[A-Z]+_DEFAULT = False$/m, f);
+    }
     assert.match(fs.readFileSync(path.join(root, 'Makefile'), 'utf8'), /hangar-run hangar-buddy/, 'not installed');
 });
 
