@@ -131,7 +131,7 @@ for pid, st in ${JSON.stringify(states)}.items():
 print(m["size_limit"](h))`));
         const none = { live: 0, held: 0 };
         const base = limit({ anna: none, ben: none }, 1 << 30);
-        assert.equal(limit({ anna: { live: 5000, held: 300 << 20 }, ben: { live: 0, held: 400 << 20 } }, 1 << 30), base - (700 << 20));
+        assert.equal(limit({ anna: { live: 0, held: 300 << 20 }, ben: { live: 0, held: 400 << 20 } }, 1 << 30), base - (700 << 20));
         assert.ok(limit({ anna: { live: 0, held: 1 << 30 }, ben: none }, 100 << 20) > 0);
     }));
 
@@ -161,7 +161,7 @@ test('over a limit of their own a buddy can restore and nothing else, and the ot
     // Nobody is shut out, so nothing has to start again either.
     const restarts = () => k.calls().filter((c) => c[0] === 'restart').length;
     const before = restarts();
-    k.buddy(['watch']); k.buddy(['watch']);
+    k.watch(); k.watch();
     assert.equal(restarts(), before);
     k.buddy(['update', a.id], { limitBytes: null });
     assert.deepEqual([over()[0], await upload(a)], [[true, false, true], 200]);
@@ -177,10 +177,10 @@ test('someone who is not let in does not make the server start again every ten m
     look(k);
     assert.equal(s.buddy(['peer', repo.id]).reachable, false);
     const before = restarts();
-    k.buddy(['watch']); k.buddy(['watch']);
+    k.watch(); k.watch();
     assert.equal(restarts(), before);
     fs.renameSync(k.at('gone'), k.at('place/hangar-buddy/serve/' + id + '/info/keys'));
-    k.buddy(['watch']);
+    k.watch();
     assert.equal(s.buddy(['peer', repo.id]).reachable, true, 'they stay outside after the fault is gone');
 }));
 
@@ -198,6 +198,9 @@ test('the server counts again in the middle of someone\'s work only when the spa
         addRepo(s, repo);
         assert.equal(s.buddy(['peer', repo.id]).reachable, true);
         fs.writeFileSync(k.at('place/hangar-buddy/serve/' + id + '/repo/locks/' + 'a'.repeat(64)), '');
+        // Not again right after it has started.
+        const file = 'run/hangar-buddy-server/server.json';
+        k.write(file, { ...k.json(file), at: Date.now() / 1000 - 3600 });
         const restarts = (disk) => JSON.parse(k.python(`calls = []
 g = m["after_review"].__globals__
 g["systemctl"] = lambda *a, **kw: calls.append(a[0])

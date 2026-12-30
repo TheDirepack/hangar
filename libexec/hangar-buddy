@@ -547,8 +547,10 @@ def sizes_in(fd):
     out = {}
     with os.scandir(fd) as entries:
         for e in entries:
-            if OBJECT_RE.fullmatch(e.name) and e.is_file(follow_symlinks=False):
-                out[e.name] = e.stat(follow_symlinks=False)
+            # The buddy can remove one at any moment.
+            with contextlib.suppress(FileNotFoundError):
+                if OBJECT_RE.fullmatch(e.name) and e.is_file(follow_symlinks=False):
+                    out[e.name] = e.stat(follow_symlinks=False)
     return out
 
 
@@ -1145,7 +1147,7 @@ def apply():
                 systemctl("reset-failed", name, name.rsplit(".", 1)[0] + ".service")
                 systemctl("start", name, problem="This machine cannot listen on port %d of %s. Is it in use?"
                           % (h["port"], ", ".join(h["addresses"])) if name == DOOR + ".socket" else "Systemd refused")
-        refresh_passwords(h, wanted)
+        refresh_passwords(wanted)
         return trouble
     except (Problem, OSError) as e:
         close_door()
@@ -1349,19 +1351,34 @@ def passwords(partners):
     return "\n".join(lines) + "\n" if lines else "# nobody\n"
 
 
-def refresh_passwords(h, partners):
-    """Who may come in, for a server that is running. One that starts reads it anyway."""
-    path = os.path.join(server_dir(), "htpasswd")
-    if not active(SERVER + ".service") or not os.path.exists(path):
-        return
-    blocked = set(read_blocked())
-    text = passwords([p for p in partners if p["id"] not in blocked])
-    with open(path, encoding="ascii") as fh:
-        if fh.read() == text:
+@contextlib.contextmanager
+def password_file():
+    """One at a time, so that a server that is starting does not keep a list that was
+    changed in the meantime."""
+    os.makedirs(RUN_DIR, mode=0o700, exist_ok=True)
+    with open(os.path.join(RUN_DIR, "passwords.lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield os.path.join(server_dir(), "htpasswd")
+
+
+def refresh_passwords(partners, blocked=None):
+    """Who may come in, for a server that runs or is starting. It goes on with everything
+    else it is doing."""
+    with password_file() as path:
+        if not os.path.exists(path):
             return
-    give("htpasswd", text)
-    systemctl("kill", "--signal=HUP", SERVER + ".service")
-    time.sleep(0.2)
+        if blocked is not None and sorted(blocked) != sorted(read_blocked()):
+            running = read_json(os.path.join(server_dir(), "server.json"))
+            give("server.json", json.dumps(dict(running, blocked=sorted(blocked))))
+        out = set(read_blocked())
+        text = passwords([p for p in partners if p["id"] not in out])
+        with open(path, encoding="ascii") as fh:
+            if fh.read() == text:
+                return
+        give("htpasswd", text)
+    if active(SERVER + ".service"):
+        systemctl("kill", "--signal=HUP", SERVER + ".service")
+        time.sleep(0.2)
 
 
 def read_blocked():
@@ -1382,10 +1399,14 @@ def prepare():
     partners, trouble = good_partners()
     good, more = look_through(h, [p for p in partners if not p["paused"]])
     make_server_dir()
-    give("htpasswd", passwords(good))
     give("cert.pem", h["tlsCert"])
     give("key.pem", h["tlsKey"])
-    give("server.json", json.dumps({"limit": size_limit(h), "blocked": [pid for pid, _ in trouble + more]}))
+    out = [pid for pid, _ in trouble + more]
+    give("server.json", json.dumps({"limit": size_limit(h), "blocked": out, "at": time.time()}))
+    with password_file():
+        # Read again: looking through everything took a while, and someone may be paused now.
+        names = {p["id"] for p in good}
+        give("htpasswd", passwords([p for p in good_partners()[0] if p["id"] in names]))
 
 
 def find_server():
@@ -1429,10 +1450,8 @@ def after_review(h, trouble):
         return
     try:
         running = read_json(os.path.join(server_dir(), "server.json"))
+        refresh_passwords(good_partners()[0], [pid for pid, _ in trouble])
     except (OSError, ValueError):
-        return
-    if sorted(running["blocked"]) != sorted(pid for pid, _ in trouble):
-        systemctl("restart", "--no-block", SERVER + ".service")
         return
     # The server counts what is removed as free, and here it is held. And it counts once,
     # while something else on this machine can fill the disk as well.

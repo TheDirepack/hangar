@@ -223,3 +223,18 @@ test('a new first buddy gets a new authority, and those who are paired keep thei
     pair(k, s);
     assert.notEqual(ca(), first);
 }));
+
+test('a pause while the server starts is not lost', { skip }, () => hosts(async (k, s) => {
+    const got = pair(k, s);
+    k.systemctl('stop', 'hangar-buddy-server.service');
+    const list = k.python(`g = m["prepare"].__globals__
+look = g["look_through"]
+def slow(h, partners, now=None):
+    out = look(h, partners, now)
+    p = m["load_partner"]("${got.id}"); p["paused"] = True; m["save_partner"](p)     # by another process
+    return out
+g["look_through"] = slow
+m["prepare"]()
+print(open(m["server_dir"]() + "/htpasswd").read())`);
+    assert.ok(!list.includes(got.id + ':'), list);
+}));
