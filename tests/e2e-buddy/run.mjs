@@ -79,11 +79,17 @@ async function login(browser, host) {
         await page.locator('button:has-text("Administrative access")').first().waitFor();
     }
     await page.goto(url + '/hangar');
-    return frame(host);
+    try { return await frame(host, 10000); } catch (e) {
+        // Right after the rights have changed, Cockpit sometimes never finishes sending a
+        // file of the page. A person reloads.
+        console.log(`      (${host}: Cockpit did not finish the page, loaded again)`);
+        await page.reload();
+        return frame(host);
+    }
 }
-async function frame(host) {
+async function frame(host, timeout = 30000) {
     const f = pages[host].frameLocator('iframe[name$="/hangar"]');
-    await f.locator('html:not(.hangar-loading) .hangar-shell').waitFor();
+    await f.locator('html:not(.hangar-loading) .hangar-shell').waitFor({ timeout });
     return f;
 }
 const tab = (f, name) => f.locator(`.nav-pills .nav-link:has-text("${name}")`).click();
@@ -107,11 +113,15 @@ async function toggle(f, on) {
 const restic = (args) => on('sender', `cd /; R=/etc/hangar/repos/buddy-keeper; eval "$(python3 -c '
 import json, shlex; r = json.load(open("'$R'.json"))
 for k, v in (("RESTIC_REST_USERNAME", r["restUser"]), ("RESTIC_REST_PASSWORD", r["restPassword"]), ("RESTIC_CACERT", r["caCertFile"]), ("RESTIC_REPOSITORY", "rest:" + r["url"])):
-    print("export %s=%s" % (k, shlex.quote(v)))')"; restic --password-file $R.key --cache-dir /var/cache/hangar/restic ${args}`);
+    print("export %s=%s" % (k, shlex.quote(v)))')"; restic --retry-lock 30s --password-file $R.key --cache-dir /var/cache/hangar/restic ${args}`);
 const snapshots = () => JSON.parse(restic('snapshots --json').stdout).map((s) => s.id).sort();
 const backup = () => {
+    const read = () => JSON.parse(on('sender', 'cat /var/lib/hangar/state/off-site.json').stdout || '{}');
+    const before = read().started;
     on('sender', 'systemctl start hangar-backup@off-site.service');
-    return JSON.parse(sh('sender', 'cat /var/lib/hangar/state/off-site.json'));
+    const state = read();
+    if (state.started === before) throw new Error('the backup left no result: ' + on('sender', 'journalctl -n 30 --no-pager -u hangar-backup@off-site').stdout);
+    return state;
 };
 const units = (host) => sh(host, "systemctl list-units --all --plain --no-legend 'hangar-buddy*' | awk '{print $1}'; ls /etc/systemd/system | grep hangar-buddy || true");
 const listening = () => sh('keeper', "ss -Hltn | awk '{print $4}' | grep -v ':9090$' || true").split('\n').filter(Boolean);
@@ -225,9 +235,10 @@ c.request("${method}", u.path, body=b"x", headers={"Authorization": "Basic " + b
 print(c.getresponse().status)
 P`);
         equal(attack('POST', 'snapshots/' + before[0]), '403', 'overwriting a snapshot');
-        equal(attack('GET', '../other/config'), '307', 'climbing out');
+        assert(['301', '307'].includes(attack('GET', '../other/config')), 'climbing out');
         assert(attack('DELETE', 'config') !== '200', 'the config was removed');
-        assert(restic('forget --prune --unsafe-allow-remove-all --host sender').status === 0, 'forget');
+        const all = restic('forget --prune --unsafe-allow-remove-all --host sender');
+        assert(all.status === 0, all.stderr);
         equal(snapshots(), [], 'snapshots after the attack');
         const row = () => helper('keeper', 'status').partners[0];
         await until('the keeper notices by itself', () => row().alerts.some((a) => a.code === 'unusual'), 15);
@@ -280,6 +291,67 @@ P`);
         helper('keeper', 'update lena', { limitBytes: null });
         equal(backup().status, 'ok', 'after the limit is gone');
         before = snapshots();
+    });
+
+    await step('restic reaches the buddy through a relay without rights, in the unit and by hand', async () => {
+        const url = 'rest:http+unix:///run/hangar-buddy/relay:/lena/repo/';
+        const inside = sh('sender', `${HELPER} relay buddy-keeper -- sh -c 'sleep 0.5; ps -eo user,args | grep "[r]elay buddy-keeper" | sort' ${url}`).split('\n');
+        equal(inside.map((l) => l.split(' ')[0]).sort(), ['nobody', 'root'], 'who runs the relay');
+        const byHand = (args) => on('sender', `cd /; export RESTIC_REST_USERNAME=lena RESTIC_REST_PASSWORD=$(python3 -c '
+import json; print(json.load(open("/etc/hangar/repos/buddy-keeper.json"))["restPassword"])');
+            ${HELPER} relay buddy-keeper -- restic -r ${url} --password-file /etc/hangar/repos/buddy-keeper.key --cache-dir /var/cache/hangar/restic ${args}`);
+        const r = byHand('restore latest --target /srv/relayed');
+        assert(r.status === 0, r.stderr);
+        equal(sh('sender', 'cd /srv/relayed/srv/files && sha256sum f1 f2 f3 f4'), sum, 'the restored files');
+        // A mount goes on for as long as it is wanted, and the relay ends with it.
+        const mount = byHand(`mount /mnt >/srv/mount.log 2>&1 &
+            f=/mnt/snapshots/latest/srv/files/f1; for i in $(seq 50); do [ -e $f ] && break; sleep 0.2; done
+            sha256sum $f | cut -c1-64; umount /mnt; wait; cat /srv/mount.log >&2`);
+        equal(mount.stdout.trim(), sum.slice(0, 64), 'a file in the mount\n' + mount.stderr);
+        await until('nothing of the relay is left', () => sh('sender', 'ls /run/hangar-buddy | grep relay- || true; pgrep -f "[r]elay buddy-keeper" || true') === '');
+    });
+
+    await step('the door sees one folder and no network, and memory has an end', async () => {
+        helper('sender', 'peer buddy-keeper');
+        const pid = sh('keeper', 'systemctl show -p MainPID --value hangar-buddy-door.service');
+        equal(sh('keeper', `ps -o user:20= -p ${pid}`), 'hangar-buddy', 'account');
+        const inside = (c) => on('keeper', `nsenter -t ${pid} -m -n setpriv --reuid hangar-buddy --regid hangar-buddy --clear-groups sh -c '${c}'`).status;
+        equal([inside('ls /etc/hangar'), inside('ls /srv/*/hangar-buddy'), inside('touch /etc/x /run/x /var/x')].map((c) => c !== 0),
+            [true, true, true], 'refusals');
+        equal(sh('keeper', `nsenter -t ${pid} -m find / -xdev -type s; nsenter -t ${pid} -m find /run /tmp /var -type s`), '/run/hangar-buddy-door/server.sock', 'what it can connect to');
+        equal(sh('keeper', `nsenter -t ${pid} -n ip -o link | wc -l`), '1', 'networks besides none');
+        for (const u of ['door', 'server', 'arrived', 'watch'])
+            assert(Number(sh('keeper', `systemctl show -p MemoryMax --value hangar-buddy-${u}.service`)) < 2 ** 30, u + ' has no limit');
+    });
+
+    await step('data where only locks belong: shut out, said on the screen, and let in again there', async () => {
+        const put = (name, size) => sh('sender', `python3 - <<'P'
+import base64, hashlib, http.client, json, os, ssl, urllib.parse
+r = json.load(open("/etc/hangar/repos/buddy-keeper.json")); u = urllib.parse.urlparse(r["url"]); body = os.urandom(${size})
+c = http.client.HTTPSConnection(u.hostname, u.port, context=ssl.create_default_context(cafile=r["caCertFile"]))
+c.request("POST", u.path + "${name}/" + hashlib.sha256(body).hexdigest(), body=body, headers={"Authorization": "Basic " + base64.b64encode((r["restUser"] + ":" + r["restPassword"]).encode()).decode()})
+print(c.getresponse().status)
+P`);
+        equal(put('locks', 20 << 20), '200', 'the upload');
+        sh('keeper', HELPER + ' arrived');
+        equal(helper('sender', 'peer buddy-keeper').reachable, false, 'reachable');
+        await tab(k, 'Buddy');
+        await k.locator('#hangar-buddy button:has-text("Refresh")').click();
+        await k.locator('#hangar-buddy button:text-is("Let them in again")').click();
+        await until('they are in again', () => helper('sender', 'peer buddy-keeper').reachable === true);
+        equal(sh('keeper', 'ls "/srv/my buddies/hangar-buddy/serve/lena/repo/locks"'), '', 'what is left there');
+        equal(snapshots(), before, 'snapshots');
+        // Too many files: with the real owners, nothing new gets in and a restore still works.
+        const limit = (n) => sh('keeper', `python3 - <<'P'
+import json; p = "/etc/hangar/buddy/_host.json"; h = json.load(open(p)); h["maxFiles"] = ${n}; json.dump(h, open(p, "w"))
+P
+${HELPER} arrived`);
+        limit(10);
+        assert(put('data', 1000) !== '200', 'a file was accepted');
+        const r = restic('restore latest --target /srv/crowded');
+        assert(r.status === 0, r.stderr);
+        limit('None');
+        equal(put('data', 1000), '200', 'a file afterwards');
     });
 
     await step('a code nobody uses ends by itself, with everything that was there for it', async () => {

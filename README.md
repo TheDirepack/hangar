@@ -235,6 +235,9 @@ everyone** (28420), and refuses a public address or a wildcard. Each buddy has a
 password of their own that leads to a section of their own. Each pairing goes one way;
 pair a second time for the other direction.
 
+Choose a folder that only root can change, also further up: Hangar refuses one that others
+may write to, because they could take the copies away.
+
 The space is shared. To keep one buddy from using all of it, give them a limit under
 **Edit**. Over that limit they can still restore, but not back up or clean up until you
 raise it.
@@ -253,17 +256,21 @@ password nobody can help you, your buddy included.
 | | |
 |---|---|
 | **Your machine is broken into** and the backups are deleted | Every stored file is put aside where the server cannot reach it, a few seconds after its snapshot. Whatever is removed stays there for 30 days and comes back with **Put back**. Nothing can be overwritten. |
-| … or your own retention is made to delete them, with many snapshots or false dates | The days are counted by the clock of the machine that keeps the copy, never by a date in a snapshot. If old snapshots disappear in bulk, Hangar warns there and drops nothing until someone answers. |
-| **The one who keeps the copy is curious**, or their machine is broken into | They have encrypted data and no key. They can still delete it, so this does not replace a local backup. |
-| **Buddies fill the disk** | One limit for all together, which counts what is held, and the last 2% of a disk, or the last GiB, are never given away. |
-| **The server program has a hole** | It is restic's own [rest-server](https://github.com/restic/rest-server), with an account of its own and no network besides the connections it is handed. Taken over, it could still change a file it holds open since the upload, but no other stored file, nor write anywhere else. It does not see home folders, Hangar's settings or what is put aside. What it removes comes back with **Put back**. In front of it is systemd's `systemd-socket-proxyd`. |
+| … or your own retention is made to delete them, with many snapshots or false dates | The days are counted by the clock of the machine that keeps the copy, never by a date in a snapshot. If old snapshots disappear in bulk, within a day or little by little over the hold period, Hangar warns there and drops nothing until someone answers. The screen always says how many removed snapshots are kept, and when the first is gone for good. |
+| **The one who keeps the copy is curious**, or their machine is broken into | They have encrypted data and no key. They do see how much there is and when it arrives, and restic stores the user name, the host name and the date with each repository password. They can try passwords for as long as they like, so choose a long random one, or let Hangar generate it. They can still delete the copy, so this does not replace a local backup. |
+| … and puts an older state of the copy in its place | restic cannot tell that from the newest one. After each backup with a retention Hangar looks for the snapshot of the backup before, and says so when it is not there. |
+| … or wants to use restic to get at your network | restic runs as root and would follow a redirect to any address. So it reaches a buddy only through a small relay without rights, which connects to that one machine, checks its certificate and passes no redirect on. A command that goes past the relay does not work. |
+| **Buddies fill the disk** | One limit for all together. It counts what is held and what each file takes on the disk, however small, in every folder a buddy can write to. The number of files has a limit too. The last 2% of a disk, or the last GiB, are not given away, and Hangar warns before that. A buddy who stores data where only locks belong is shut out until you let them in again; the others go on. |
+| **The server program has a hole** | It is restic's own [rest-server](https://github.com/restic/rest-server), with an account of its own and no network besides the connections it is handed. Taken over, it could still change a file it holds open since the upload, but no other stored file, nor write anywhere else. It does not see home folders, Hangar's settings or what is put aside. What it removes comes back with **Put back**. In front of it is a small process of Hangar, with the same account and no way to anywhere else, that hands connections on without looking at them. |
 | **Someone poses as the other machine** | Only its own certificate is accepted. Nothing is sent to anyone else, no password either. |
 | **Someone reads the code** | A second use cancels the pairing, and the digits would not be the same. The certificate in the code is checked before anything is sent. |
 
 What it does not do: if nobody notices for longer than the hold period, removed
 snapshots are gone. A file that was removed within seconds of its arrival may not have
-been put aside yet. One buddy can use up the shared space, and someone in your private
-network can keep the port busy; both delay backups and touch none.
+been put aside yet. One buddy without a limit can use up the shared space. An address
+can have 64 connections at a time, so one machine cannot keep the port busy, but someone
+with many addresses in your private network can. Both delay backups and touch none.
+The rescue image has no relay: started from it, restic talks to the buddy directly.
 
 ### Who cleans up, and when
 

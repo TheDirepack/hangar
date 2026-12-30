@@ -6,7 +6,7 @@ RUN if command -v dnf >/dev/null; then \
         python3 openssl iproute make shadow-utils procps-ng util-linux hostname passwd sudo && dnf clean all; \
     else \
       apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends systemd \
-        systemd-sysv dbus cockpit-ws cockpit-bridge cockpit-system python3 openssl iproute2 make procps sudo && \
+        systemd-sysv dbus cockpit-ws cockpit-bridge cockpit-system python3 openssl iproute2 make procps sudo fuse3 && \
       rm -rf /var/lib/apt/lists/*; \
     fi
 # Only for the browser of the test, on a port of 127.0.0.1.
