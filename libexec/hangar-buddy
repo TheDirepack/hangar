@@ -28,6 +28,10 @@
 #
 # If files cannot be put aside for someone, their password stops working.
 #
+# On the sending side, restic reaches the one who keeps the copy through `relay` only: a
+# small process without rights that connects to that machine and to nothing else, and
+# passes no redirect on. restic runs as root and would follow one anywhere.
+#
 # Everything configured is in CONF_DIR/buddy: _host.json for this machine and ID.json for
 # each buddy. While one cannot be read, nothing is accepted and nothing is removed.
 #
@@ -36,11 +40,13 @@
 import asyncio
 import base64
 import contextlib
+import ctypes
 import datetime
 import fcntl
 import grp
 import hashlib
 import http.client
+import http.server
 import ipaddress
 import json
 import os
@@ -49,7 +55,9 @@ import re
 import secrets
 import shutil
 import signal
+import select
 import socket
+import socketserver
 import ssl
 import stat
 import subprocess
@@ -2378,6 +2386,227 @@ def leave(rid):
     return {"told": told}
 
 
+# ---- the way to a buddy -----------------------------------------------------------------------------
+#
+# restic follows a redirect to any address, and here it runs as root on a machine whose
+# own services trust what comes from inside. So for a buddy it never talks to the network.
+# The address that hangar gives it is a socket that does not exist:
+#
+#     rest:http+unix:///run/hangar-buddy/relay:/USER/repo/
+#
+# and `hangar-buddy relay ID -- restic ...` puts one there for as long as that restic runs.
+# A command that was started without it fails, and reaches nobody.
+
+NOWHERE = "rest:http+unix:///run/hangar-buddy/relay:"
+BLOCK = 1 << 18
+
+
+def relay(rid, command):
+    """Become this restic, with a relay to the buddy beside it that ends when it ends."""
+    _repo, where, info, ca = load_repo(rid)
+    section = info[:-len("info")] + "repo/"
+    if command.count(NOWHERE + section) != 1:
+        raise Problem("This command does not go to the buddy %s." % rid)
+    os.makedirs(RUN_DIR, mode=0o700, exist_ok=True)
+    directory = tempfile.mkdtemp(prefix="relay-", dir=RUN_DIR)
+    path = os.path.join(directory, "s")
+    listener = socket.socket(socket.AF_UNIX)
+    listener.bind(path)
+    os.chmod(path, 0o600)
+    listener.listen(64)
+    ended, alive = os.pipe()
+    if os.fork() == 0:
+        try:
+            # Not a child of restic, which would not wait for it.
+            if os.fork() == 0:
+                os.close(alive)
+                look_after_relay(listener, where, section, ca, ended, directory)
+        finally:
+            os._exit(0)
+    os.wait()
+    listener.close()
+    os.close(ended)
+    os.set_inheritable(alive, True)         # restic holds it open until it is gone
+    command = [("rest:http+unix://%s:%s" % (path, section)) if a == NOWHERE + section else a for a in command]
+    try:
+        os.execvp(command[0], command)
+    except OSError as e:
+        raise Problem("%s cannot be started. (%s)" % (command[0], e.strerror))
+
+
+def look_after_relay(listener, where, section, ca, ended, directory):
+    # A stop reaches all processes of a unit at once, and restic still has to remove its lock.
+    for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(number, signal.SIG_IGN)
+    null = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2):
+        os.dup2(null, fd)               # whoever reads the output of restic waits for its end
+    child = os.fork()
+    if child == 0:
+        try:
+            os.close(ended)
+            give_up_rights()
+            serve_relay(listener, where, section, ca)
+        finally:
+            os._exit(0)
+    listener.close()
+    os.read(ended, 1)
+    os.kill(child, signal.SIGKILL)
+    os.waitpid(child, 0)
+    shutil.rmtree(directory, ignore_errors=True)
+
+
+def give_up_rights():
+    """What talks to the other machine has none of root's rights, and cannot get any."""
+    os.chdir("/")
+    if IS_ROOT:
+        os.setgroups([])
+        os.setresgid(65534, 65534, 65534)
+        os.setresuid(65534, 65534, 65534)
+        if ctypes.CDLL(None, use_errno=True).prctl(38, 1, 0, 0, 0) != 0:       # PR_SET_NO_NEW_PRIVS
+            raise OSError("no_new_privs")
+
+
+def serve_relay(listener, where, section, ca):
+    context = ssl.create_default_context(cadata=ca)
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+
+    class Relay(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        out = None
+
+        def log_message(self, *_args):
+            pass
+
+        def address_string(self):
+            return "restic"
+
+        def connection_out(self):
+            """The one of this restic connection, unless the other side has closed it."""
+            if self.out and self.out.sock and select.select([self.out.sock], [], [], 0)[0]:
+                self.out.close()
+            if not self.out or not self.out.sock:
+                self.out = http.client.HTTPSConnection(*where, timeout=300, context=context)
+            return self.out
+
+        def answer(self, status, text):
+            body = (text + "\n").encode()
+            self.close_connection = True
+            self.send_response(status)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def body(self, left):
+            while left:
+                data = self.rfile.read(min(left, BLOCK))
+                if not data:
+                    raise OSError("restic went away")
+                left -= len(data)
+                yield data
+
+        def pieces(self):
+            """The same for a body whose length is not said before."""
+            while True:
+                size = self.rfile.readline(20)
+                if not re.fullmatch(rb"[0-9A-Fa-f]{1,15}\r\n", size):
+                    raise OSError("restic went away")
+                yield from self.body(int(size, 16))
+                if self.rfile.read(2) != b"\r\n":
+                    raise OSError("restic went away")
+                if int(size, 16) == 0:
+                    return
+
+        def pass_on(self):
+            if not self.path.startswith(section) or ".." in self.path:
+                return self.answer(403, "not the repository of this buddy")
+            length, coding = self.headers.get_all("Content-Length", []), self.headers.get_all("Transfer-Encoding", [])
+            if len(length) + len(coding) > 1 or any(c != "chunked" for c in coding) or \
+                    not all(re.fullmatch(r"[0-9]{1,18}", n) for n in length):
+                return self.answer(400, "the length is not clear")
+            begun = False
+            try:
+                out = self.connection_out()
+                out.putrequest(self.command, self.path, skip_accept_encoding=True)
+                for name in ("Authorization", "Accept", "Range", "Content-Type", "User-Agent"):
+                    if name in self.headers:
+                        out.putheader(name, self.headers[name])
+                if coding:
+                    out.putheader("Transfer-Encoding", "chunked")
+                elif length or self.command == "POST":
+                    out.putheader("Content-Length", length[0] if length else "0")
+                out.endheaders()
+                wanted = True
+                for data in self.pieces() if coding else self.body(int(length[0]) if length else 0):
+                    # A server that has no space says so and closes, without reading all of it.
+                    # restic would not look for an answer before it has sent everything.
+                    try:
+                        if wanted:
+                            out.send(b"%x\r\n%s\r\n" % (len(data), data) if coding else data)
+                    except (ConnectionError, ssl.SSLError):
+                        wanted = False
+                if coding and wanted:
+                    out.send(b"0\r\n\r\n")
+                res = out.getresponse()
+                if 300 <= res.status < 400:
+                    # Whoever keeps the copy has no reason to send restic anywhere.
+                    out.close()
+                    return self.answer(403, "the machine of the buddy answered with a redirect, which is refused")
+                begun = True
+                self.send_response(res.status)
+                if not wanted:
+                    self.close_connection = True
+                    self.send_header("Connection", "close")
+                size = res.getheader("Content-Length")
+                for name in ("Content-Type", "Content-Range", "Accept-Ranges"):
+                    if res.getheader(name):
+                        self.send_header(name, res.getheader(name))
+                has_body = self.command != "HEAD" and res.status not in (204, 304)
+                chunked = has_body and res.length is None
+                if chunked:
+                    self.send_header("Transfer-Encoding", "chunked")
+                elif size is not None and re.fullmatch(r"[0-9]{1,18}", size):
+                    self.send_header("Content-Length", size)
+                self.end_headers()
+                while has_body:
+                    data = res.read1(BLOCK)
+                    if not data:
+                        break
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data) if chunked else data)
+                if chunked:
+                    self.wfile.write(b"0\r\n\r\n")
+                elif has_body and res.length:
+                    raise OSError("the answer broke off")
+                res.read()
+            except (OSError, http.client.HTTPException, ValueError) as e:
+                if self.out:
+                    self.out.close()
+                self.close_connection = True
+                if not begun:
+                    self.answer(502, "%s does not answer: %s" % (where[0], e))
+
+        do_GET = do_HEAD = do_POST = do_DELETE = pass_on
+
+        def finish(self):
+            if self.out:
+                self.out.close()
+            with contextlib.suppress(OSError):
+                super().finish()
+
+    class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+        daemon_threads = True
+
+        def handle_error(self, *_args):
+            pass
+
+    server = Server("", Relay, bind_and_activate=False)
+    server.socket.close()
+    server.socket = listener
+    server.serve_forever()
+
+
 # ---- the side that keeps, afterwards ------------------------------------------------------------------
 
 
@@ -2535,9 +2764,11 @@ COMMANDS = {
 
 def main(argv):
     try:
+        if len(argv) > 4 and argv[1] == "relay" and argv[3] == "--":
+            relay(argv[2], argv[4:])
         command = COMMANDS.get(argv[1] if len(argv) > 1 else "")
         if not command or len(argv) != 2 + command[1]:
-            raise Problem("usage: hangar-buddy %s [ID]" % "|".join(COMMANDS))
+            raise Problem("usage: hangar-buddy %s [ID], or relay ID -- restic ..." % "|".join(COMMANDS))
         args = list(argv[2:])
         if command[2]:
             try:

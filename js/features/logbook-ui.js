@@ -607,7 +607,7 @@
     function resticText(op, opts) {
         let argv;
         try {
-            argv = [(opts && opts.binary) || 'restic'].concat(R.buildArgs(op, opts || {}));
+            argv = ((opts && opts.relay) || []).concat([(opts && opts.binary) || 'restic'], R.buildArgs(op, opts || {}));
         } catch (e) {
             return Promise.reject(e);
         }

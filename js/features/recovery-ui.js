@@ -924,7 +924,9 @@
                         out.push(Object.assign({
                             id: id,
                             kind: str(repo.kind),
-                            url: Repos.buildUrl(repo),
+                            // A rescue system reaches a buddy itself, and this machine does not.
+                            url: Repos.directUrl(repo),
+                            runUrl: Repos.buildUrl(repo),
                             label: Repos.describe(repo)
                         }, Repos.spawnEnv(repo)));
                     } catch (e) {
@@ -1242,10 +1244,12 @@
             async resticFix(op, done) {
                 try {
                     const environ = this.environ();
+                    const repo = this.selectedRepo();
+                    const same = repo && repo.url === trim(this.form.repoUrl);
                     await Restic.run(op, Object.assign({
-                        repoUrl: trim(this.form.repoUrl),
+                        repoUrl: same ? repo.runUrl : trim(this.form.repoUrl),
                         passwordFile: trim(this.form.keyPath) || Secrets.keyPath(trim(this.form.repoId))
-                    }, environ ? { environ: environ } : {}));
+                    }, environ ? { environ: environ } : {}, same && repo.relay ? { relay: repo.relay } : {}));
                     this.error = null;
                     this.notice = done || 'Done. Try the operation again.';
                 } catch (e) {

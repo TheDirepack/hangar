@@ -172,8 +172,29 @@
         return split.address;
     }
 
-    // Never holds a login: that is in envFor(), as command lines are readable by everyone.
+    // restic runs as root and follows a redirect to any address, so the machine of a buddy
+    // could send it to services inside this one. It reaches a buddy through a relay that
+    // connects to nobody else, and the address it gets works with that relay only: a
+    // command without relayFor() fails, and reaches nobody. Must match restic_command in
+    // libexec/hangar-run and NOWHERE in libexec/hangar-buddy.
+    const BUDDY_HELPER = '/usr/libexec/hangar/hangar-buddy';
+    const BUDDY_URL_RE = /^rest:https:\/\/(?:\[[0-9A-Fa-f:.]+\]|[^/:@[\]]+):[0-9]+(\/[a-z0-9-]+\/repo\/)$/;
+
+    function relayFor(repo) {
+        return repo && repo.buddy ? [BUDDY_HELPER, 'relay', str(repo.id), '--'] : [];
+    }
+
     function buildUrl(repo) {
+        const url = directUrl(repo);
+        if (!repo.buddy) return url;
+        const m = BUDDY_URL_RE.exec(url);
+        if (!m) fail('The address of this buddy cannot be used.', { field: 'url' });
+        return 'rest:http+unix:///run/hangar-buddy/relay:' + m[1];
+    }
+
+    // The address itself, for a rescue system, where there is no relay.
+    // Never holds a login: that is in envFor(), as command lines are readable by everyone.
+    function directUrl(repo) {
         if (!repo || typeof repo !== 'object') fail('Repository definition is missing.', repo);
         const kind = str(repo.kind);
         if (KINDS.indexOf(kind) < 0) fail('Unknown repository kind: ' + (kind || '(empty)') + '.', repo.kind);
@@ -401,7 +422,8 @@
     function spawnEnv(repo) {
         const env = envFor(repo);
         const environ = Object.keys(env).sort().map((k) => k + '=' + env[k]);
-        return environ.length ? { environ: environ } : {};
+        const relay = relayFor(repo);
+        return Object.assign(environ.length ? { environ: environ } : {}, relay.length ? { relay: relay } : {});
     }
 
     // The size limit read back as a sentence, or '' when the repository has none.
@@ -490,7 +512,7 @@
 
     const HangarRepos = {
         KINDS, SCHEMES, REQUIRED,
-        buildUrl, parseUrl, validate, envFor, spawnEnv, ENV_FIELDS, describe, uploadLimit, checkInterval,
+        buildUrl, directUrl, relayFor, parseUrl, validate, envFor, spawnEnv, ENV_FIELDS, describe, uploadLimit, checkInterval,
         parseRcloneRemotes, listRcloneRemotes
     };
     root.HangarRepos = HangarRepos;

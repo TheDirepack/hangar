@@ -1480,3 +1480,20 @@ test('uploadLimit and checkInterval read whole numbers and nothing else', () => 
         });
     assert.equal(Repos.checkInterval({ checkEveryDays: 3651 }), null);
 });
+
+// ---------------------------------------------------------------- a buddy
+
+test('restic gets an address for a buddy that leads nowhere without the relay', () => {
+    const at = (url) => ({ id: 'buddy-attic', kind: 'rest', buddy: true, url, restUser: 'lena', restPassword: 'secret' });
+    for (const host of ['100.64.0.7', '[fd00::7]']) {
+        const repo = at('https://' + host + ':28420/lena/repo/');
+        assert.equal(Repos.buildUrl(repo), 'rest:http+unix:///run/hangar-buddy/relay:/lena/repo/');
+        assert.equal(Repos.directUrl(repo), 'rest:https://' + host + ':28420/lena/repo/');
+        assert.deepEqual(Repos.spawnEnv(repo).relay, ['/usr/libexec/hangar/hangar-buddy', 'relay', 'buddy-attic', '--']);
+    }
+    for (const url of ['http://100.64.0.7:28420/lena/repo/', 'https://100.64.0.7:28420/lena/repo/x/', 'https://100.64.0.7/lena/repo/'])
+        assertGeneric(() => Repos.buildUrl(at(url)));
+    const other = { id: 'nas', kind: 'rest', url: 'https://rest.example:8000/' };
+    assert.equal(Repos.buildUrl(other), Repos.directUrl(other));
+    assert.equal(Repos.spawnEnv(other).relay, undefined);
+});

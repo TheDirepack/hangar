@@ -571,7 +571,8 @@
             // cockpit.spawn takes a list of strings; a configured binary that is not
             // one (or not usable as one) falls back rather than reaching the bridge.
             const binary = o.binary ? str(o.binary) : '';
-            argv = [binary || 'restic'].concat(buildArgs(op, o));
+            // `relay` is for a repository at a buddy, see js/core/repos.js.
+            argv = asList(o.relay).concat([binary || 'restic'], buildArgs(op, o));
         } catch (e) {
             return Promise.reject(e);
         }

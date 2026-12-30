@@ -273,3 +273,46 @@ test('a failed check is red on both screens although the snapshot was written', 
     assert.equal(row.status, 'failed');
     assert.match(row.detail, /snapshot was written/);
 });
+
+// ------------------------------------------------ a buddy
+
+test('no screen starts restic for a buddy without the relay, and none names the machine', async () => {
+    const buddy = { id: 'off', kind: 'rest', buddy: true, url: 'https://100.64.0.7:28420/lena/repo/',
+        restUser: 'lena', restPassword: 'shhh', caCertFile: '/etc/hangar/repos/off.pem' };
+    const calls = [];
+    const logbook = LogbookUi.hangarLogbookUi(), repos = ReposUi.hangarReposUi(), recovery = RecoveryUi.hangarRecoveryUi();
+    const overview = Overview.hangarOverview(), jobs = JobsUi.hangarJobsUi();
+    repos.refresh = overview.refresh = jobs.reload = async () => {};
+    Object.assign(globalThis, { HangarRepos: Repos, HangarRestic: Restic, HangarSecrets: Secrets });
+    globalThis.cockpit = {
+        spawn(argv) { if (argv.includes('restic')) calls.push(argv); return Promise.resolve('[]'); },
+        file: () => ({})
+    };
+    try {
+        await withRepo(buddy, async () => {
+            const row = ReposUi.toRow(buddy);
+            for (const f of ['testConnection', 'unlock', 'check']) await repos[f](row);
+            Object.assign(logbook, { repoId: 'off', repo: buddy });
+            await logbook.loadSnapshots();
+            assert.equal(await logbook.ensureMount(), false);
+            await overview.remediate({ id: 'j', repoId: 'off', remediation: 'unlock' });
+            Object.assign(jobs, { repos: [buddy], jobs: [{ id: 'j', repo: 'off' }], failure: { jobId: 'j', repoId: 'off', remediation: 'unlock' } });
+            await jobs.applyRemediation();
+            calls.push(Overview.statsArgv(buddy));
+            await recovery.loadRepos();
+            recovery.form.repoId = 'off';
+            recovery.onRepoChange();
+            // A rescue system has no relay, so its own address is the direct one.
+            assert.equal(recovery.form.repoUrl, 'rest:' + buddy.url);
+            await recovery.resticFix('unlock');
+        });
+    } finally {
+        for (const k of ['HangarRepos', 'HangarRestic', 'HangarSecrets', 'cockpit']) delete globalThis[k];
+    }
+    assert.equal(calls.length, 10);
+    for (const argv of calls) {
+        assert.deepEqual(argv.slice(0, 5), ['/usr/libexec/hangar/hangar-buddy', 'relay', 'off', '--', 'restic']);
+        assert.ok(argv.includes('rest:http+unix:///run/hangar-buddy/relay:/lena/repo/'));
+        assert.doesNotMatch(argv.join(' '), /100\.64|shhh/);
+    }
+});

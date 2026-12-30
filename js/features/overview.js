@@ -837,7 +837,8 @@
             !S || typeof S.keyPath !== 'function' ||
             !E || typeof E.buildArgs !== 'function')
             throw failure(d, 'A core module required to read repository health is missing.');
-        return ['restic'].concat(E.buildArgs('stats', {
+        const relay = typeof R.relayFor === 'function' ? R.relayFor(repo) : [];
+        return relay.concat(['restic'], E.buildArgs('stats', {
             repoUrl: R.buildUrl(repo),
             passwordFile: S.keyPath(obj(repo) ? repo.id : repo),
             // raw-data is the size the repository occupies on the destination.

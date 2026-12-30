@@ -1603,9 +1603,32 @@ def guard_config(repo, warnings):
     }
 
 
+BUDDY_HELPER = os.environ.get("HANGAR_BUDDY_HELPER", "/usr/libexec/hangar/hangar-buddy")
+BUDDY_URL_RE = re.compile(r"rest:https://(?:\[[0-9A-Fa-f:.]+\]|[^/:@\[\]]+):[0-9]+(/[a-z0-9-]+/repo/)")
+
+
+def restic_command(repo):
+    """The start of every restic command for this repository. Mirror of buildUrl and relayFor
+    in js/core/repos.js.
+
+    restic runs as root and follows a redirect to any address, so the machine of a buddy
+    could send it to services inside this one. It reaches a buddy through a relay that
+    connects to nobody else. The address works with the relay only: see `relay` in
+    hangar-buddy.
+    """
+    url = repo_url(repo)
+    if not repo.get("buddy"):
+        return ["restic", "-r", url]
+    m = BUDDY_URL_RE.fullmatch(url)
+    if not m:
+        die(1, "the address of this buddy cannot be used", repo=str(repo.get("id")))
+    return [BUDDY_HELPER, "relay", repo["id"], "--", "restic", "-r",
+            "rest:http+unix:///run/hangar-buddy/relay:" + m.group(1)]
+
+
 def build_plan(job, repo):
     try:
-        url = repo_url(repo)
+        restic = restic_command(repo)
     except (KeyError, TypeError, AttributeError) as e:
         die(1, "repository definition is incomplete",
             repo=str(repo.get("id")), kind=str(repo.get("kind")), field=str(e))
@@ -1634,7 +1657,7 @@ def build_plan(job, repo):
     #   unable to locate cache directory: neither $XDG_CACHE_HOME nor $HOME
     # It exits 1 before reading a byte of the repository, so a scheduled backup
     # would fail every night while the same command typed at a shell worked.
-    base = ["restic", "-r", url, "--password-file", pwfile,
+    base = restic + ["--password-file", pwfile,
             "--cache-dir", RESTIC_CACHE_DIR]
     limit = upload_limit(repo)
     if limit:

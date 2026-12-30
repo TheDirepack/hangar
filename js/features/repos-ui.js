@@ -684,7 +684,7 @@
     function runDocument(op, opts) {
         let argv;
         try {
-            argv = ['restic'].concat(Restic.buildArgs(op, opts));
+            argv = ((opts && opts.relay) || []).concat(['restic'], Restic.buildArgs(op, opts));
         } catch (e) {
             return Promise.reject(e);
         }
