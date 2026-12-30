@@ -153,6 +153,21 @@ test('summarizeJob: a failed unit with no state file is a failure, not "never ru
 
 // --- summarizeJob: ok ----------------------------------------------------
 
+test('summarizeJob: a good run next to another machine of the same name is amber, with the way out', () => {
+    const row = O.summarizeJob({}, { status: 'ok', kind: 'OK', same_name: 'debian' }, null);
+    assert.equal(row.status, 'partial');
+    assert.match(row.label, /another machine has the same name/);
+    assert.match(row.detail, /^Another machine called "debian".*another host name/);
+    for (const status of ['partial', 'size-limit-exceeded', 'prune-failed', 'hook-failed', 'check-failed']) {
+        const plain = O.summarizeJob({}, { status, kind: 'OK' }, null);
+        const both = O.summarizeJob({}, { status, kind: 'OK', same_name: 'debian' }, null);
+        assert.equal(both.status, plain.status);
+        assert.equal(both.label, plain.label);
+        assert.ok(both.detail.startsWith(plain.detail + ' Another machine called "debian"'), status);
+    }
+    assert.doesNotMatch(O.summarizeJob({}, { status: 'ok', same_name: 'debian' }, { service: { active: true } }).detail, /debian/);
+});
+
 test('summarizeJob: a good run reports its duration', () => {
     const s = O.summarizeJob({ id: 'n' }, state({ data_added: undefined }), null);
     assert.equal(s.status, 'ok');

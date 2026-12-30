@@ -1004,10 +1004,19 @@
     };
 
     function lastResultLabel(state) {
+        const label = resultLabel(state);
+        // Added to any other problem, so that none of them hides it.
+        if (isObj(state) && state.same_name && str(state.status) !== 'ok')
+            label.text += '. Another machine has the same name';
+        return label;
+    }
+
+    function resultLabel(state) {
         if (!isObj(state)) return { tone: 'idle', text: 'Never run' };
         switch (str(state.status)) {
         case 'ok':
-            return { tone: 'ok', text: 'Succeeded' };
+            return state.same_name ? { tone: 'partial', text: 'Backed up, but another machine has the same name' }
+                : { tone: 'ok', text: 'Succeeded' };
         case 'partial':
             return {
                 tone: 'partial',
