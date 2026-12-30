@@ -72,6 +72,11 @@ RUNTIME_ROOT = os.environ.get("HANGAR_RUNTIME_ROOT", "/run")
 UNIT_DIR = os.environ.get("HANGAR_UNIT_DIR", "/etc/systemd/system")
 HELPER = os.environ.get("HANGAR_BUDDY_HELPER", "/usr/libexec/hangar/hangar-buddy")
 PORT = int(os.environ.get("HANGAR_BUDDY_PORT", "28420"))
+# For a host that decides them, in this file: the switch while the settings say
+# nothing, and the folder with a link to each timer that starts by itself, where
+# systemctl cannot enable one.
+SWITCH_DEFAULT = False
+WANTS_DIR = os.environ.get("HANGAR_WANTS_DIR", "")
 
 BUDDY_DIR = os.path.join(CONF_DIR, "buddy")
 REPO_DIR = os.path.join(CONF_DIR, "repos")
@@ -252,9 +257,9 @@ def enabled():
     """The switch. A settings file that cannot be read is not permission."""
     path = os.path.join(CONF_DIR, "config.json")
     try:
-        return read_json(path).get("buddyBackup") is True
+        return read_json(path).get("buddyBackup", SWITCH_DEFAULT) is True
     except FileNotFoundError:
-        return False
+        return SWITCH_DEFAULT
     except (OSError, ValueError) as e:
         raise Problem("Hangar's settings in %s cannot be read: %s" % (path, e))
 
@@ -1401,16 +1406,29 @@ def job_timer(jid):
 
 
 def timer_enabled(name):
+    if WANTS_DIR:
+        return os.path.lexists(os.path.join(WANTS_DIR, name))
     return systemctl("is-enabled", "--quiet", name).returncode == 0
 
 
 def enable_timer(name):
     """Whether it worked."""
-    return systemctl("enable", "--now", name).returncode == 0
+    if not WANTS_DIR:
+        return systemctl("enable", "--now", name).returncode == 0
+    os.makedirs(WANTS_DIR, mode=0o755, exist_ok=True)
+    remove(os.path.join(WANTS_DIR, name))
+    os.symlink("../" + name, os.path.join(WANTS_DIR, name))
+    systemctl("daemon-reload")
+    return systemctl("start", name).returncode == 0
 
 
 def disable_timer(name):
-    systemctl("disable", "--now", name)
+    if not WANTS_DIR:
+        systemctl("disable", "--now", name)
+        return
+    remove(os.path.join(WANTS_DIR, name))
+    systemctl("daemon-reload")
+    systemctl("stop", name)
 
 
 def sending(on):

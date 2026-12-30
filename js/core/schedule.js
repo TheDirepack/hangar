@@ -22,6 +22,13 @@
     const UNIT_PREFIX = 'hangar-backup@';
     const HELPER = '/usr/libexec/hangar/hangar-run';
     const REPO_DIR = '/etc/hangar/repos';
+    // An immutable system generates /etc/systemd/system, so nothing can be
+    // written or enabled there. The units live in a directory of hangar's own,
+    // which the host puts on the unit search path of systemd.
+    const UNIT_DIR = '/etc/hangar/units';
+    // Reached only once the repository passwords are readable. timers.target
+    // would start the timers before that.
+    const WANTED_BY = 'nas-protected-services.target';
     const CRED_PREFIX = Secrets ? Secrets.CRED_PREFIX : 'hangar-repo-';
     // Retained for callers that referenced it; now derived per repository.
     function passwordCredentialName(repoId) { return CRED_PREFIX + repoId; }
@@ -531,7 +538,7 @@
             'AccuracySec=' + accuracy,
             '',
             '[Install]',
-            'WantedBy=timers.target'
+            'WantedBy=' + WANTED_BY
         );
         return lines.join('\n') + '\n';
     }
@@ -567,7 +574,9 @@
             activeState: u.ActiveState || 'inactive',
             subState: u.SubState || 'dead',
             unitFileState: fileState,
-            enabled: fileState === 'enabled' || fileState === 'enabled-runtime' || fileState === 'static',
+            enabled: fileState === 'enabled' || fileState === 'enabled-runtime' || fileState === 'static'
+                // systemd reports only links in its own directories as enabled.
+                || (Array.isArray(u.WantedBy) && u.WantedBy.includes(WANTED_BY)),
             active: u.ActiveState === 'active' || u.ActiveState === 'activating',
             failed: u.ActiveState === 'failed' || (u.Result !== undefined && u.Result !== 'success'),
             result: u.Result === undefined ? null : u.Result,
@@ -648,16 +657,27 @@
         return Promise.all([propsFor(timer), propsFor(service)]).then((r) => ({ timer: r[0], service: r[1] }));
     }
 
+    const WANTS_DIR = UNIT_DIR + '/' + WANTED_BY + '.wants';
+
+    // EnableUnitFiles only ever writes below /etc/systemd/system, so the link is
+    // made here. It is the same link that [Install] describes.
+    function privileged(argv) {
+        if (!available()) return noBus();
+        return cockpit.spawn(argv, { superuser: 'require', err: 'message' });
+    }
+
     function enable(jobId) {
         let name;
         try { name = timerUnit(jobId); } catch (e) { return Promise.reject(e); }
-        return callManager('EnableUnitFiles', [[name], false, true]).then(() => daemonReload());
+        return privileged(['install', '-d', '-m', '0755', WANTS_DIR])
+            .then(() => privileged(['ln', '-sfn', '../' + name, WANTS_DIR + '/' + name]))
+            .then(() => daemonReload());
     }
 
     function disable(jobId) {
         let name;
         try { name = timerUnit(jobId); } catch (e) { return Promise.reject(e); }
-        return callManager('DisableUnitFiles', [[name], false]).then(() => daemonReload());
+        return privileged(['rm', '-f', '--', WANTS_DIR + '/' + name]).then(() => daemonReload());
     }
 
     function start(jobId) {
@@ -684,7 +704,7 @@
     }
 
     const HangarSchedule = {
-        UNIT_PREFIX, HELPER, REPO_DIR, CRED_PREFIX, passwordCredentialName,
+        UNIT_PREFIX, HELPER, REPO_DIR, UNIT_DIR, WANTED_BY, CRED_PREFIX, passwordCredentialName,
         DEFAULT_RANDOMIZED_DELAY_SEC, DEFAULT_ACCURACY_SEC, DEFAULT_TIMEOUT,
         SHORTHAND,
         // pure

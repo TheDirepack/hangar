@@ -136,3 +136,24 @@ test('jobs that were paused stay on the list until they have really started agai
     assert.notEqual(s.systemctl('is-enabled', timer), 0);
 }));
 
+// systemctl cannot enable anything there, so the link is what starts a timer.
+test('where a folder of links starts the timers, pausing and unpairing take the link away', { skip }, () => hosts(async (k, s) => {
+    const got = pair(k, s);
+    addRepo(s, got.repo);
+    const timer = 'hangar-backup@nightly.timer';
+    const wants = s.at('units/nas-protected-services.target.wants');
+    s.env.HANGAR_WANTS_DIR = wants;
+    fs.writeFileSync(s.at('units/' + timer), '[Timer]\n');
+    fs.mkdirSync(wants);
+    fs.symlinkSync('../' + timer, path.join(wants, timer));
+    s.systemctl('start', timer);
+    const state = () => [fs.readdirSync(wants).length, s.systemctl('is-active', timer) === 0];
+    s.switch(false); s.buddy(['apply']);
+    assert.deepEqual(state(), [0, false]);
+    s.switch(true); s.buddy(['apply']);
+    assert.deepEqual(state(), [1, true]);
+    assert.equal(fs.readlinkSync(path.join(wants, timer)), '../' + timer);
+    s.buddy(['leave', got.repo.id]);
+    assert.deepEqual(state(), [0, false], 'the timer comes back with the next start');
+    assert.ok(!s.calls().some((c) => c[0] === 'enable' && c.includes(timer)));
+}));

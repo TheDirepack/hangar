@@ -45,6 +45,8 @@ import time
 import urllib.parse
 
 CONF_DIR = os.environ.get("HANGAR_CONF_DIR", "/etc/hangar")
+# The switch of Buddy Backup while the settings say nothing. A host can decide it here.
+BUDDY_DEFAULT = False
 STATE_DIR = os.environ.get("HANGAR_STATE_DIR", "/var/lib/hangar/state")
 # Must equal CACHE_DIR in js/engine/restic.js; tests/smoke.mjs asserts they agree.
 # restic finds its cache from $XDG_CACHE_HOME or $HOME, and a systemd unit has
@@ -2735,9 +2737,11 @@ def refuse_when_buddy_is_off(repo):
     try:
         with open(os.path.join(CONF_DIR, "config.json"), encoding="utf-8") as fh:
             settings = json.load(fh)
+    except FileNotFoundError:
+        settings = {}
     except (OSError, ValueError):
         settings = None
-    if not isinstance(settings, dict) or settings.get("buddyBackup") is not True:
+    if not isinstance(settings, dict) or settings.get("buddyBackup", BUDDY_DEFAULT) is not True:
         die(1, "Buddy Backup is switched off in Hangar's settings, so nothing is sent")
 
 
