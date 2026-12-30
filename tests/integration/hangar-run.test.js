@@ -1124,6 +1124,8 @@ const CREDENTIAL_REPOS = {
         credentials: { AWS_ACCESS_KEY_ID: 'AKIA', AWS_SECRET_ACCESS_KEY: 'shhh' } },
     'both, where the form wins': Object.assign(formRepo('s3', S3_FIELDS),
         { credentials: { AWS_ACCESS_KEY_ID: 'old', AWS_SESSION_TOKEN: 'tok', B2_ACCOUNT_KEY: 'other-backend', HANGAR_TEST_SETTING: 'unrelated' } }),
+    'rclone with an encrypted configuration': { id: 'main', kind: 'rclone', remote: 'x',
+        credentials: { RCLONE_CONFIG_PASS: 'pw', AWS_PROFILE: 'work', RESTIC_CACERT: '/ca.pem' } },
     'unusable values': { id: 'main', kind: 's3', endpoint: 'e', bucket: 'b', accessKeyId: '  ',
         credentials: { 'A=B': 'x', AWS_SESSION_TOKEN: null, AWS_PROFILE: '', AWS_REGION: ['x'], AWS_OK: true } },
     'values the two languages could read differently': { id: 'main', kind: 'b2', bucket: 'b',
@@ -1134,7 +1136,7 @@ const CREDENTIAL_REPOS = {
 
 for (const [name, repo] of Object.entries(CREDENTIAL_REPOS)) {
     test('restic gets the same credentials from the runner as from the page: ' + name, async () => {
-        const names = ['AWS_', 'B2_', 'AZURE_', 'GOOGLE_', 'HANGAR_TEST_SETTING'];
+        const names = ['AWS_', 'B2_', 'AZURE_', 'GOOGLE_', 'RCLONE_', 'RESTIC_CACERT', 'HANGAR_TEST_SETTING'];
         const stub = `#!/bin/sh
 env | grep -E '^(${names.join('|')}|A=)' | sort > "$HANGAR_CONF_DIR/env.$(echo "$*" | grep -q ' forget ' && echo forget || echo backup)"
 echo '{"message_type":"summary","snapshot_id":"deadbeef"}'
@@ -1392,4 +1394,61 @@ test('a retention setting that is not understood is refused, not passed over', (
     withConfig([LOCAL_REPO], [job], (dir) => {
         assert.throws(() => plan(dir, job.id), /unknown retention setting/);
     });
+});
+
+// ---------------------------------------------------------- the regular check
+
+// Runs a job once for each answer of `restic check`, and returns [exit, status, checked].
+async function checks(answers, id = 'vols') {
+    const job = { id, repo: 'main', sources: [{ id: 'src', kind: 'filesystem', paths: ['/etc'] }] };
+    const stub = `#!/bin/sh
+case " $* " in
+*" check "*) echo x >> "$HANGAR_CONF_DIR/checked"; cat "$HANGAR_CONF_DIR/answer" >&2; test ! -s "$HANGAR_CONF_DIR/answer"; exit;;
+*" ls "*) exit 0;;
+esac
+echo '{"message_type":"summary","snapshot_id":"deadbeef"}'
+`;
+    return withStubHost(job, { restic: stub }, async (host) => {
+        fs.writeFileSync(path.join(host.dir, 'repos', 'main.json'),
+            JSON.stringify(Object.assign({}, LOCAL_REPO, { checkEveryDays: 30 })));
+        const count = path.join(host.dir, 'checked');
+        fs.writeFileSync(count, '');
+        return answers.map((answer) => {
+            fs.writeFileSync(path.join(host.dir, 'answer'), answer);
+            const before = fs.statSync(count).size;
+            const r = require('node:child_process').spawnSync('python3', [HELPER, id], { env: host.env, encoding: 'utf8' });
+            return [r.status, host.state().status, fs.statSync(count).size > before];
+        });
+    });
+}
+
+test('a server that answers with an error leaves the check due, but not for ever', async () => {
+    const busy = 'Fatal: unexpected HTTP response (503): 503 Service Unavailable\n';
+    const due = [0, 'ok', true];
+    const failed = [5, 'check-failed', true];
+    assert.deepEqual(await checks([busy, busy, busy, busy, '', '']), [due, due, failed, failed, due, [0, 'ok', false]]);
+    // A check that works in between starts the count again, and an outage is not counted.
+    assert.deepEqual(await checks(['server response unexpected: 502 Bad Gateway (502)', 'context deadline exceeded',
+        'dial tcp 10.0.0.1:8000: connection refused', 'dial tcp 10.0.0.1:8000: connection refused']), [due, due, due, due]);
+});
+
+test('damaged data is reported at once, whatever else the server says', async () => {
+    const failed = [5, 'check-failed', true];
+    for (const text of ['ciphertext verification failed\n503 Service Unavailable\n', 'hash mismatch\ndial tcp: i/o timeout\n',
+        'Fatal: repository contains errors\n',
+        // As restic 0.19 prints it: a request that was repeated, and a file that is gone.
+        '{"message_type":"error","message":"Load(<data/9d>, 1, 0) returned error, retrying after 1s: unexpected HTTP response (503): 503 Service Unavailable"}\n' +
+        '{"message_type":"error","message":"pack 9de9: does not exist\\n"}\n',
+        'retrying after 1s: dial tcp: connection refused\nFatal: repository contains errors\n'])
+        assert.deepEqual(await checks([text]), [failed], text);
+});
+
+test('a problem that was found stands until a check succeeds', async () => {
+    const failed = [5, 'check-failed', true];
+    assert.deepEqual(await checks(['hash mismatch', '503 Service Unavailable', 'dial tcp: connection refused', '']),
+        [failed, failed, failed, [0, 'ok', true]]);
+});
+
+test('a job can have the name of the file a check is recorded in', async () => {
+    assert.deepEqual(await checks(['', ''], 'check-main'), [[0, 'ok', true], [0, 'ok', false]]);
 });
