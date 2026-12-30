@@ -13,7 +13,8 @@
 #                          systemd-socket-proxyd, which hands every connection on.
 #   hangar-buddy-server    rest-server, on a socket in the file system.
 #   hangar-buddy-arrived   puts new files aside as soon as a snapshot has arrived.
-#   hangar-buddy-watch     checks sizes, ages and warnings every ten minutes.
+#   hangar-buddy-watch     checks sizes, ages and warnings every ten minutes, and every
+#                          minute whether the disk is filling up quickly.
 #   hangar-buddy-code      takes the password of a pairing code away after ten minutes.
 #
 # A buddy may delete in their own section, because only they have the key and so only
@@ -89,8 +90,17 @@ STARTING_SECONDS = 300        # and while it looks through a large place first
 REQUEST_SECONDS = 30          # for one request to another machine, all of it
 LOCK_FRESH = 35 * 60          # restic renews its lock every five minutes
 REVIEW_EVERY = 6 * 3600
+WATCH_EVERY = 595
 MAX_MESSAGE = 4096
 NEARLY_FULL = 0.85
+FILE_COST = 1024              # what a file takes besides its content, about
+MAX_NOTE = 64 << 10           # a lock of restic has a few hundred bytes
+MAX_NOTES = 1 << 20           # and all of them together never come near this,
+MOST_NOTES = 2000             # nor near this number
+NOTE_ROOM = 64 << 10          # so that a lock fits when the space is used up: a restore needs one
+RECOUNT_EVERY = 600           # the server starts again for a new limit no more often than this
+ONE_ADDRESS, ALL_ADDRESSES = 64, 1024       # connections. restic uses five or so
+SILENT = 900
 
 IS_ROOT = os.geteuid() == 0
 
@@ -118,10 +128,10 @@ def may_drop(age, hold_days, alarm):
     return not alarm and age >= hold_days * DAY
 
 
-def room_for_new(space, held, live, spare):
-    """How many bytes the server may have in all: never more than the space leaves once
-    what is held is taken off, nor more than the disk can spare."""
-    return max(min(space - held, live + spare), 0)
+def room_for_new(space, used, spare):
+    """How many bytes may still be added: never more than the space leaves once everything
+    in it is taken off, what is only held as well, nor more than the disk can spare."""
+    return max(min(space - used, spare), 0)
 
 
 def must_count_again(excess, space, full, working):
@@ -554,6 +564,51 @@ def sizes_in(fd):
     return out
 
 
+def cost(info):
+    """What a file takes on the disk. Its length says little about a small one."""
+    return max(info.st_size, info.st_blocks * 512) + FILE_COST
+
+
+def more_files_than(limit, fd):
+    """Whether there are more files below than that. Stops there, and keeps no names."""
+    count, todo = 0, [os.dup(fd)]
+    try:
+        while todo:
+            here = todo.pop()
+            try:
+                with os.scandir(here) as entries:
+                    for e in entries:
+                        count += 1
+                        if count > limit:
+                            return True
+                        if e.is_dir(follow_symlinks=False):
+                            todo.append(os.open(e.name, DIR_FLAGS, dir_fd=here))
+            finally:
+                os.close(here)
+    finally:
+        for left in todo:
+            os.close(left)
+    return False
+
+
+def weigh(fd, alone=False):
+    """What all files below take, without keeping a name. With `alone`, only those that
+    have no second name."""
+    total = 0
+    for _path, _dirs, files, dirfd in os.fwalk(".", dir_fd=fd):
+        for name in files:
+            with contextlib.suppress(FileNotFoundError):
+                info = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
+                if not alone or info.st_nlink == 1:
+                    total += cost(info)
+    return total
+
+
+def most_files(h):
+    """For each buddy. restic packs 16 MB into a file, so this is far more than it needs."""
+    return h.get("maxFiles") or min(max(250_000, h["spaceBytes"] // (8 << 20)), 2_000_000)
+
+
 def link_missing(src, dst, gid, names):
     """Hard links in dst for the named files of src, never for anything else.
     Returns how many are new."""
@@ -571,6 +626,15 @@ def link_missing(src, dst, gid, names):
     return count
 
 
+def one_again(name, src, dst):
+    """A file was removed and stored again: let both names be the first one."""
+    tmp = "." + name
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(tmp, dir_fd=src)
+    os.link(name, tmp, src_dir_fd=dst, dst_dir_fd=src, follow_symlinks=False)
+    os.rename(tmp, name, src_dir_fd=src, dst_dir_fd=src)
+
+
 def put_aside(p, fd):
     """Every stored file has a second name in held/ when this returns, with the number
     of those that did not have one before."""
@@ -579,7 +643,11 @@ def put_aside(p, fd):
     with folder("serve", p["id"], "repo", start=fd) as repo, folder("held", p["id"], start=fd) as held:
         for bucket in BUCKETS:
             with folder(bucket, start=repo) as src, folder(bucket, start=held) as dst:
-                count += link_missing(src, dst, gid, names_in(src) - names_in(dst))
+                here, there = sizes_in(src), sizes_in(dst)
+                count += link_missing(src, dst, gid, here.keys() - there.keys())
+                for name in here.keys() & there.keys():
+                    if here[name].st_ino != there[name].st_ino:
+                        one_again(name, src, dst)
         if exists("config", repo) and not exists("config", held):
             own_file("config", repo, gid)
             os.link("config", "config", src_dir_fd=repo, dst_dir_fd=held, follow_symlinks=False)
@@ -614,18 +682,27 @@ def review(h, p, now=None):
     """
     now = time.time() if now is None else now
     with state(p["id"]) as st, home(h) as fd:
+        messages(p, fd, st)
+        noted = notes(p, fd, st, now)
+        with folder("serve", p["id"], start=fd) as section, folder("held", p["id"], start=fd) as aside:
+            st["crowded"] = more_files_than(most_files(h), section) or more_files_than(most_files(h), aside)
+            if st["crowded"]:
+                # Keeping all their names in memory is what someone who did this wants. The
+                # space they take still counts, or the others would get it a second time.
+                st.update(live=weigh(section), held=weigh(aside, True), other=0)
+                return dict(st)
         put_aside(p, fd)
-        live, held, received = {}, {}, {}
+        live, held, received, other = {}, {}, {}, 0
         with folder("serve", p["id"], "repo", start=fd) as repo, folder("held", p["id"], start=fd) as aside:
             for bucket in BUCKETS:
                 with folder(bucket, start=repo) as src, folder(bucket, start=aside) as dst:
                     here = sizes_in(src)
-                    live.update({bucket + "/" + n: s.st_size for n, s in here.items()})
+                    live.update({bucket + "/" + n: cost(s) for n, s in here.items()})
                     there = sizes_in(dst)
-                    held.update({bucket + "/" + n: s.st_size for n, s in there.items()})
+                    held.update({bucket + "/" + n: cost(s) for n, s in there.items()})
                     if bucket == "snapshots":
                         received = {"snapshots/" + n: s.st_mtime for n, s in there.items()}
-                    drop_leftovers(src, now)
+                    other += drop_leftovers(src, now)
 
             old = st.get("gone") or {}
             elapsed = int(now - st.get("reviewed", now))
@@ -653,17 +730,55 @@ def review(h, p, now=None):
                   heldFiles=len(gone), snapshots=sum(1 for r in live if r.startswith("snapshots/")))
         if received:
             st["lastReceived"] = min(max(received.values()), now)
-        messages(p, fd, st)
+        st["other"] = other + noted
         return dict(st)
 
 
+def notes(p, fd, st, now):
+    """What lies in the two folders that stay open for someone over their limit: locks, and
+    messages for us. Returns what it takes, and clears up what cannot be one of them.
+
+    Someone who stores data there is shut out until a person lets them in again. No
+    restic does that, and it would take the space of the others.
+    """
+    total, junk, count = 0, 0, 0
+    for place, largest in (("repo/locks", MAX_NOTE), ("info/keys", MAX_MESSAGE)):
+        with folder("serve", p["id"], place, start=fd) as box, os.scandir(box) as entries:
+            for e in entries:
+                with contextlib.suppress(FileNotFoundError, IsADirectoryError):
+                    info = e.stat(follow_symlinks=False)
+                    junk, count = junk + info.st_size, count + 1
+                    if not st.get("barred") and (junk > MAX_NOTES or count > MOST_NOTES):
+                        st["barred"] = now
+                        log("warning", "a buddy stored data where only small notes belong, and is shut out", partner=p["id"])
+                    if st.get("barred") or info.st_size > largest or info.st_mtime < now - DAY:
+                        os.unlink(e.name, dir_fd=box)
+                    else:
+                        total += cost(info)
+    return total
+
+
+def has_notes(p, fd):
+    for place in ("repo/locks", "info/keys"):
+        with folder("serve", p["id"], place, start=fd) as box, os.scandir(box) as entries:
+            if next(entries, None):
+                return True
+    return False
+
+
 def drop_leftovers(fd, now):
-    """Uploads that broke off. rest-server before 0.15 leaves them behind."""
+    """Uploads that broke off. rest-server before 0.15 leaves them behind. Returns what
+    those take that may still be under way."""
+    total = 0
     for name in os.listdir(fd):
         if ".rest-server-temp" in name:
             with contextlib.suppress(OSError):
-                if os.stat(name, dir_fd=fd, follow_symlinks=False).st_mtime < now - DAY:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if info.st_mtime < now - DAY:
                     os.unlink(name, dir_fd=fd)
+                else:
+                    total += cost(info)
+    return total
 
 
 def messages(p, fd, st):
@@ -692,7 +807,7 @@ def read_messages(fd):
 
 
 def used(st):
-    return st.get("live", 0) + st.get("held", 0)
+    return st.get("live", 0) + st.get("held", 0) + st.get("other", 0)
 
 
 def used_by_all():
@@ -711,7 +826,7 @@ def write_plain(dirfd, name, value):
 def tell(h, p):
     """What the buddy sees on their own screen, served as a file like any other."""
     st = read_state(p["id"])
-    free = h["spaceBytes"] - used_by_all()
+    free = min(h["spaceBytes"] - used_by_all(), disk_spare(h))
     if p.get("limitBytes"):
         free = min(free, p["limitBytes"] - used(st))
     with home(h) as fd, folder("serve", p["id"], "info", start=fd) as top:
@@ -720,37 +835,49 @@ def tell(h, p):
             "holdDays": h["holdDays"], "lastReceived": st.get("lastReceived")})
 
 
+def disk_room(h):
+    """(what is free on the disk, what is never given away)"""
+    disk = os.statvfs(home_of(h))
+    return disk.f_bavail * disk.f_frsize, max(GIB, disk.f_blocks * disk.f_frsize // 50)
+
+
 def disk_spare(h):
     """How much of the disk may still be given away."""
-    disk = os.statvfs(home_of(h))
-    return max(disk.f_bavail * disk.f_frsize - max(GIB, disk.f_blocks * disk.f_frsize // 50), 0)
+    free, reserve = disk_room(h)
+    return max(free - reserve, 0)
 
 
 def size_limit(h):
     """The number for rest-server --max-size.
 
-    It compares that with everything below its folder, so what is only held has to
-    come off first, and the folders themselves on top. The last of the disk is never
-    given away, whatever the space for buddies is.
+    It compares that with the length of everything below its folder. So this is what lies
+    there now, whoever put it there and whatever it is, and what may still be added. The
+    second part comes from what everything takes on the disk, with what is only held. A
+    server that starts again gives nobody more than there was before.
     """
-    states = [read_state(pid) for pid in known_ids()]
-    live, held = sum(s.get("live", 0) for s in states), sum(s.get("held", 0) for s in states)
-    room = room_for_new(h["spaceBytes"], held, live, disk_spare(h))
-    folders = 0
-    serve = os.path.join(home_of(h), "serve")
-    objects = {os.path.join(serve, pid, "repo", b) for pid in known_ids() for b in BUCKETS}
-    for path, _dirs, files, dirfd in os.fwalk(serve):
-        folders += os.fstat(dirfd).st_size
-        if path not in objects:
-            for name in files:
-                with contextlib.suppress(OSError):
-                    folders += os.stat(name, dir_fd=dirfd, follow_symlinks=False).st_size
-    # 0 would mean no limit at all.
-    return room + folders + 1
+    there = 0
+    for _path, _dirs, files, dirfd in os.fwalk(os.path.join(home_of(h), "serve")):
+        there += os.fstat(dirfd).st_size
+        for name in files:
+            with contextlib.suppress(OSError):
+                there += os.stat(name, dir_fd=dirfd, follow_symlinks=False).st_size
+    # Never 0, which would mean no limit at all.
+    return there + max(room_for_new(h["spaceBytes"], used_by_all(), disk_spare(h)), NOTE_ROOM)
 
 
 def over_limit(p, st):
     return bool(p.get("limitBytes")) and used(st) > p["limitBytes"]
+
+
+def may_change(h, p, st):
+    """Whether this buddy may store and remove now. Reading is always possible.
+
+    The limit of the server stops new files first, and removing goes on. Only when half of
+    the reserve of the disk is gone as well does everything stop: whoever fills the rest
+    of it takes it from this machine, not from the buddies.
+    """
+    free, reserve = disk_room(h)
+    return not over_limit(p, st) and not st.get("crowded") and free > reserve // 2
 
 
 def allow_changes(h, pid, allowed):
@@ -775,7 +902,7 @@ def look_through(h, partners, now=None):
     good, trouble = [], []
     for p in partners:
         try:
-            allow_changes(h, p["id"], not over_limit(p, review(h, p, now)))
+            allow_changes(h, p["id"], may_change(h, p, review(h, p, now)))
             good.append(p)
         except (Problem, OSError) as e:
             trouble.append((p["id"], str(e)))
@@ -907,7 +1034,9 @@ def escaped(path):
 
 def render(h, partners):
     """All units, by name. What listens on the network is the first, and only that."""
-    values = {"account": ACCOUNT, "door": DOOR, "server": SERVER, "helper": HELPER, "proxy": proxy(),
+    values = {"account": ACCOUNT, "proxy": proxy(), "door": DOOR, "server": SERVER, "helper": HELPER,
+              # Enough for as many files as a buddy may have, and an end to it.
+              "memory": 512 + most_files(h) * 1024 // (1 << 20),
               "sock": back_socket(), "doordir": door_dir(), "root": RUNTIME_ROOT,
               "serve": escaped(os.path.join(home_of(h), "serve")),
               "listen": "".join("ListenStream=%s:%d\n" % (host(a), h["port"]) for a in h["addresses"]),
@@ -979,6 +1108,7 @@ TimeoutStartSec=30min
 PrivateNetwork=yes
 RestrictAddressFamilies=none
 LimitNOFILE=4096
+MemoryMax=%(memory)dM
 """ + SANDBOX.replace("%", "%%"), ARRIVED + ".service": """\
 [Unit]
 Description=Buddy Backup: put aside what has arrived
@@ -991,6 +1121,7 @@ ExecStartPre=/bin/sleep 2
 ExecStart=%(helper)s arrived
 Nice=10
 IOSchedulingClass=idle
+MemoryMax=%(memory)dM
 """, WATCH + ".service": """\
 [Unit]
 Description=Buddy Backup: look after the copies
@@ -1000,13 +1131,17 @@ Type=oneshot
 ExecStart=%(helper)s watch
 Nice=10
 IOSchedulingClass=idle
+MemoryMax=%(memory)dM
+# It runs every minute, and says nothing when there is nothing.
+LogLevelMax=notice
 """, WATCH + ".timer": """\
 [Unit]
 Description=Buddy Backup: look after the copies
 
 [Timer]
 OnBootSec=3min
-OnUnitActiveSec=10min
+OnUnitActiveSec=1min
+AccuracySec=10s
 
 [Install]
 WantedBy=timers.target
@@ -1344,7 +1479,8 @@ def stopped():
 
 
 def passwords(partners):
-    lines = ["%s:%s" % (p["id"], p["passwordHash"]) for p in partners if not p["paused"]]
+    lines = ["%s:%s" % (p["id"], p["passwordHash"]) for p in partners
+             if not p["paused"] and not read_state(p["id"]).get("barred")]
     code = open_invite()
     if code:
         lines.append("pair:" + password_hash(code["secret"]))
@@ -1455,7 +1591,12 @@ def after_review(h, trouble):
         return
     # The server counts what is removed as free, and here it is held. And it counts once,
     # while something else on this machine can fill the disk as well.
-    full = used_by_all() > h["spaceBytes"] or disk_spare(h) == 0
+    spare = disk_spare(h)
+    full = used_by_all() > h["spaceBytes"] or spare == 0
+    # Starting again breaks off what the others are doing. Nobody gets to do that every
+    # minute by removing and storing the same things.
+    if 0 <= time.time() - running.get("at", 0) < (RECOUNT_EVERY if spare else 60):
+        return
     if must_count_again(running["limit"] - size_limit(h), h["spaceBytes"], full, busy(h)):
         systemctl("restart", "--no-block", SERVER + ".service")
 
@@ -1472,14 +1613,21 @@ def arrived():
 
 
 def host_alerts(h):
-    share = used_by_all() / h["spaceBytes"]
+    out, share = [], used_by_all() / h["spaceBytes"]
+    free, reserve = disk_room(h)
+    if free <= reserve:
+        out.append({"code": "disk-full", "level": "danger", "text": "The disk with the copies is almost full, so new "
+                    "backups are refused. The last of it is kept for this machine."})
+    elif free < 2 * reserve and share < 0.98:
+        out.append({"code": "disk-low", "level": "warning", "text": "The disk with the copies is getting full, whatever "
+                    "the space for buddies is: soon new backups are refused."})
     if share >= 0.98:
-        return [{"code": "full", "level": "danger", "text": "The space for buddies is used up, so new backups "
-                 "are refused."}]
-    if share >= NEARLY_FULL:
-        return [{"code": "nearly-full", "level": "warning",
-                 "text": "%d%% of the space for buddies is used." % int(share * 100)}]
-    return []
+        out.append({"code": "full", "level": "danger", "text": "The space for buddies is used up, so new backups "
+                    "are refused."})
+    elif share >= NEARLY_FULL:
+        out.append({"code": "nearly-full", "level": "warning",
+                    "text": "%d%% of the space for buddies is used." % int(share * 100)})
+    return out
 
 
 def alerts_for(h, p, st, now):
@@ -1494,6 +1642,12 @@ def alerts_for(h, p, st, now):
     if st.get("unusual"):
         add("unusual", "danger", "Unusual removal: %s. Ask your buddy whether that was them. Until you "
             "answer here, no removed file is dropped for good." % st["unusual"]["reason"])
+    if st.get("barred"):
+        add("barred", "danger", "Shut out: this buddy stored data where only small notes belong, which no backup "
+            "does. It was removed. Ask them what happened before you let them in again.")
+    if st.get("crowded"):
+        add("crowded", "danger", "Far more files than a backup needs. They can still restore, but nothing new is "
+            "accepted and removed files are not counted down. Ask your buddy, or unpair them.")
     if st.get("ended"):
         add("ended", "warning", "Your buddy has ended the pairing. The stored data is still here.")
     elif now - (st.get("lastReceived") or p.get("created") or now) > h["staleDays"] * DAY:
@@ -1506,11 +1660,36 @@ def alerts_for(h, p, st, now):
     return out
 
 
+def quiet(h):
+    """Whether nothing happened to the disk since the last look that cannot wait for the
+    next. It only asks the file system, so a disk that sleeps goes on sleeping."""
+    path, now = os.path.join(RUN_DIR, "last-look.json"), time.time()
+    try:
+        disk = os.statvfs(home_of(h))
+    except OSError:
+        return False
+    seen = {"at": now, "free": disk.f_bavail * disk.f_frsize, "files": disk.f_files - disk.f_ffree}
+    try:
+        last = read_json(path)
+        if 0 <= now - last["at"] < WATCH_EVERY and last["free"] - seen["free"] < GIB and \
+                seen["files"] - last["files"] < 20_000:
+            return True
+    except (OSError, ValueError, KeyError, TypeError):
+        pass                # the first look
+    os.makedirs(RUN_DIR, mode=0o700, exist_ok=True)
+    write_json(path, seen)
+    return False
+
+
 def watch():
     """The timer. Everything here can wait ten minutes, and nothing needs a buddy."""
     if not enabled():
         switch_off()
         return
+    with contextlib.suppress(Problem):
+        h = load_host()
+        if h and quiet(h):
+            return
     apply()
     h = load_host()
     if not h:
@@ -1524,8 +1703,12 @@ def watch():
     for p in partners:
         try:
             with home(h) as fd:
-                new = put_aside(p, fd)
-            if new or p["id"] in blocked or not 0 <= now - read_state(p["id"]).get("reviewed", 0) < REVIEW_EVERY or busy(h):
+                with folder("serve", p["id"], start=fd) as section:
+                    crowd = more_files_than(most_files(h), section)
+                new = crowd or has_notes(p, fd) or put_aside(p, fd)
+            st = read_state(p["id"])
+            if new or p["id"] in blocked or st.get("crowded") or busy(h) or \
+                    not 0 <= now - st.get("reviewed", 0) < REVIEW_EVERY:
                 due.append(p)
         except (Problem, OSError):
             due.append(p)           # and the review says why
@@ -2094,7 +2277,11 @@ def restore_removed(pid):
 def acknowledge(pid):
     with state(pid) as st:
         st.pop("unusual", None)
+        barred = st.pop("barred", None)
         st["seen"] = sorted(st.get("gone") or {})
+        st.pop("most", None)        # what is there now is what the next look compares with
+    if barred:
+        said(apply(), pid)
     return {}
 
 
@@ -2176,10 +2363,12 @@ def status():
         st = read_state(pid)
         row = {"id": pid, "name": st.get("name") or pid, "live": st.get("live", 0), "held": st.get("held", 0),
                "heldFiles": st.get("heldFiles", 0), "snapshots": st.get("snapshots", 0),
+               "other": st.get("other", 0), "goneSnapshots": st.get("goneSnapshots", 0), "goneFor": st.get("goneFor"),
                "lastReceived": st.get("lastReceived"), "paused": False, "limitBytes": None, "alerts": []}
         try:
             p = load_partner(pid)
-            row.update(name=p["name"], paused=p["paused"], limitBytes=p.get("limitBytes"), alerts=alerts_for(h, p, st, now) if on and h else [])
+            row.update(name=p["name"], paused=p["paused"], limitBytes=p.get("limitBytes"),
+                       alerts=alerts_for(h, p, st, now) if on and h else [])
         except Problem as e:
             row["alerts"] = [{"code": "unreadable", "level": "danger", "text": str(e)}]
         partners.append(row)
