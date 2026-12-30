@@ -9,8 +9,8 @@
 # folder and one amount of space for all of them. This helper runs as root, writes the
 # units, and looks after what is stored:
 #
-#   hangar-buddy-door      the port, on the chosen addresses only. systemd's own
-#                          systemd-socket-proxyd, which hands every connection on.
+#   hangar-buddy-door      the port, on the chosen addresses only. Hands every connection
+#                          on without looking at it, and counts them for each address.
 #   hangar-buddy-server    rest-server, on a socket in the file system.
 #   hangar-buddy-arrived   puts new files aside as soon as a snapshot has arrived.
 #   hangar-buddy-watch     checks sizes, ages and warnings every ten minutes, and every
@@ -33,6 +33,7 @@
 #
 # Exit: 0 done, 1 refused or failed with the reason on stderr.
 
+import asyncio
 import base64
 import contextlib
 import datetime
@@ -1038,13 +1039,6 @@ def back_socket():
     return os.path.join(door_dir(), "server.sock")
 
 
-def proxy():
-    for path in ("/usr/lib/systemd/systemd-socket-proxyd", "/lib/systemd/systemd-socket-proxyd"):
-        if os.path.exists(path):
-            return path
-    return "systemd-socket-proxyd"
-
-
 SANDBOX = """\
 UMask=0077
 CapabilityBoundingSet=
@@ -1080,7 +1074,7 @@ def escaped(path):
 
 def render(h, partners):
     """All units, by name. What listens on the network is the first, and only that."""
-    values = {"account": ACCOUNT, "proxy": proxy(), "door": DOOR, "server": SERVER, "helper": HELPER,
+    values = {"account": ACCOUNT, "door": DOOR, "server": SERVER, "helper": HELPER,
               # Enough for as many files as a buddy may have, and an end to it.
               "memory": 512 + most_files(h) * 1024 // (1 << 20),
               "sock": back_socket(), "doordir": door_dir(), "root": RUNTIME_ROOT,
@@ -1110,7 +1104,7 @@ After=%(server)s.socket
 [Service]
 User=%(account)s
 Group=%(account)s
-ExecStart=%(proxy)s --connections-max=1024 %(sock)s
+ExecStart=%(helper)s door
 # It gets its connections from its socket unit and cannot open one to anywhere. Its
 # /run is empty but for the server: many daemons listen there, and some, NetBird for
 # one, take orders from anyone who can reach their socket.
@@ -1613,6 +1607,94 @@ def serve():
     os.execv(server, [server, "--path", at("serve"), "--private-repos", "--htpasswd-file", at("htpasswd"),
                       "--tls", "--tls-cert", at("cert.pem"), "--tls-key", at("key.pem"),
                       "--max-size", str(read_json(at("server.json"))["limit"])])
+
+
+def door():
+    """ExecStart of the door: hand every connection to the server, and count them.
+
+    It never looks at what goes through. One address can only have so many connections,
+    so nobody can take the places of the others, and one on which nothing moves for a
+    quarter of an hour is closed. A restic that comes back opens a new one.
+    """
+    if os.environ.get("LISTEN_PID") != str(os.getpid()):
+        raise Problem("This has to be started by its socket unit.")
+    listeners = [socket.socket(fileno=3 + i) for i in range(int(os.environ.get("LISTEN_FDS") or 0))]
+    asyncio.run(keep_door(listeners))
+
+
+async def keep_door(listeners):
+    loop, inside = asyncio.get_running_loop(), {}       # address: {task: [when something moved]}
+
+    async def pump(src, dst, moved):
+        while True:
+            data = await loop.sock_recv(src, 1 << 16)
+            if not data:
+                with contextlib.suppress(OSError):
+                    dst.shutdown(socket.SHUT_WR)
+                return
+            moved[0] = loop.time()
+            await loop.sock_sendall(dst, data)
+            moved[0] = loop.time()
+
+    async def connect(conn, address, moved):
+        try:
+            with conn, socket.socket(socket.AF_UNIX) as back:
+                back.setblocking(False)
+                while True:
+                    try:
+                        back.connect(back_socket())
+                        break
+                    except BlockingIOError:         # many at once; such a socket has no other way to wait
+                        await asyncio.sleep(0.05)
+                ways = [asyncio.ensure_future(pump(*way, moved)) for way in ((conn, back), (back, conn))]
+                try:
+                    await asyncio.gather(*ways)
+                finally:
+                    for way in ways:
+                        way.cancel()
+                    await asyncio.gather(*ways, return_exceptions=True)
+        except OSError:
+            pass            # either side went away
+        finally:
+            inside[address].pop(asyncio.current_task(), None)
+            if not inside[address]:
+                del inside[address]
+
+    async def listen(listener):
+        listener.setblocking(False)
+        while True:
+            try:
+                conn, peer = await loop.sock_accept(listener)
+            except OSError:
+                await asyncio.sleep(0.1)
+                continue
+            address = peer[0].split("%")[0]
+            mine = inside.get(address, {})
+            if len(mine) >= ONE_ADDRESS:
+                conn.close()
+                continue
+            if sum(map(len, inside.values())) >= ALL_ADDRESSES:
+                # Full. Whoever has the most gives up the one that was silent longest.
+                most = max(inside.values(), key=len)
+                if len(most) <= len(mine) + 1:
+                    conn.close()
+                    continue
+                min(most, key=lambda task: most[task][0]).cancel()
+            conn.setblocking(False)
+            moved = [loop.time()]
+            # The entry before the task runs for the first time.
+            task = asyncio.ensure_future(connect(conn, address, moved))
+            inside.setdefault(address, {})[task] = moved
+
+    waiting = [asyncio.ensure_future(listen(x)) for x in listeners]
+    while True:
+        await asyncio.sleep(30)
+        for task, moved in [i for tasks in inside.values() for i in tasks.items()]:
+            if loop.time() - moved[0] > SILENT:
+                task.cancel()
+        for w in waiting:
+            if w.done():
+                w.result()
 
 
 def busy(h):
@@ -2437,7 +2519,7 @@ COMMANDS = {
     "acknowledge": (acknowledge, True, False), "remove": (forget_partner, True, True),
     # for the units
     "watch": (watch, False, False), "arrived": (arrived, False, False), "prepare": (prepare, False, False),
-    "serve": (serve, False, False), "stopped": (stopped, False, False),
+    "serve": (serve, False, False), "door": (door, False, False), "stopped": (stopped, False, False),
 }
 
 

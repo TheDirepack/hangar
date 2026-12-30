@@ -273,3 +273,24 @@ print(json.dumps({"alarm": r.alarm, "reason": (r.st.get("unusual") or {}).get("r
     })));
 });
 
+test('one address cannot take all places at the door', { skip }, () => hosts(async (k, s) => {
+    const { repo } = pair(k, s);
+    addRepo(s, repo);
+    const open = (address, n) => Promise.all(Array.from({ length: n }, () => new Promise((resolve) => {
+        const c = net.connect({ port: k.port, host: '127.0.0.1', localAddress: address });
+        c.on('error', () => {}); c.on('close', () => { c.gone = true; }); c.on('connect', () => resolve(c));
+    })));
+    const wait = () => new Promise((r) => setTimeout(r, 1200));
+    const all = await open('127.0.0.2', 100);
+    await wait();
+    assert.equal(all.filter((c) => !c.gone).length, 64);
+    assert.equal(s.buddy(['peer', repo.id]).reachable, true);
+    // As many addresses as it takes to fill it. Someone new still gets a place.
+    for (let i = 3; i < 20; i++) all.push(...await open('127.0.0.' + i, 64));
+    await wait();
+    assert.ok(all.filter((c) => !c.gone).length > 1000);
+    assert.equal(s.buddy(['peer', repo.id]).reachable, true);
+    assert.equal(restic(s, repo, ['init']).status, 0);
+    all.forEach((c) => c.destroy());
+}));
+

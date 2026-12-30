@@ -3,7 +3,7 @@
 # user: the socket is opened, the first connection starts the service with the socket
 # as fd 3, ExecStartPre can refuse, ExecStopPost runs afterwards. No sandbox, no
 # accounts — tests/e2e-buddy covers those with the real systemd.
-import json, os, re, select, shutil, signal, socket, subprocess, sys, time
+import json, os, re, resource, select, shutil, signal, socket, subprocess, sys, time
 
 ROOT = os.environ["FAKE_SYSTEMD"]
 DIRS = [os.environ["HANGAR_UNIT_DIR"]]
@@ -46,6 +46,8 @@ def run_service(unit, listeners=()):
             if listeners:
                 high = [os.dup2(l.fileno(), 50 + i) for i, l in enumerate(listeners)]
                 for i, fd in enumerate(high): os.dup2(fd, 3 + i)
+                files = values(unit, "LimitNOFILE")
+                if files: resource.setrlimit(resource.RLIMIT_NOFILE, (int(files[0]), int(files[0])))
                 os.environ.update(LISTEN_FDS=str(len(listeners)), LISTEN_PID=str(os.getpid()))
         pid = os.fork()
         if pid == 0:
