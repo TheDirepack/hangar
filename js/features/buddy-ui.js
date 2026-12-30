@@ -121,6 +121,8 @@
             peerSpace(s) {
                 const p = this.peer(s);
                 if (!p || !p.reachable || typeof p.free !== 'number') return '';
+                if (p.over) return Buddy.size(p.used) + ' used there, more than your buddy allows. You can restore, ' +
+                    'but not back up until they raise the limit.';
                 return Buddy.size(p.used) + ' used there, ' + Buddy.size(p.free) + ' free';
             },
 
@@ -171,7 +173,7 @@
             join() { return emit('hangar:buddy-dialog', { step: 'join', hostname: this.status.hostname }); },
             edit(p) { return emit('hangar:buddy-dialog', { step: 'edit', partner: p }); },
             again(p) { return emit('hangar:buddy-dialog', { step: 'again', partner: p }); },
-            unpair(p) { return emit('hangar:buddy-dialog', { step: 'remove', partner: p }); },
+            unpair(p) { return emit('hangar:buddy-dialog', { step: 'remove', partner: p, status: this.status }); },
             pause(p) { return this.run(p.id, ['update', p.id], { paused: !p.paused }); },
             acknowledge(p) { return this.run(p.id, ['acknowledge', p.id]); },
             finish(s) { return emit('hangar:repository-paired', { repoId: s.repo }); },
@@ -214,6 +216,8 @@
             addresses: [],
             form: Buddy.hostForm(null),
             isNew: true,
+            fixedPlace: false,
+            lostPlace: false,
             name: '',
             limitGB: '',
             problems: [],
@@ -224,6 +228,7 @@
             code: '',
             ownName: '',
             digits: '',
+            expires: 0,
             copied: false,
             removeData: '',
             accepted: false,
@@ -242,7 +247,8 @@
                 this.stop();
                 const status = o.status || {};
                 Object.assign(this, { step: o.step, partner: o.partner || null, addresses: status.addresses || [],
-                    form: Buddy.hostForm(status), isNew: !status.host, name: o.step === 'edit' ? o.partner.name : '',
+                    form: Buddy.hostForm(status), isNew: !status.host, fixedPlace: Buddy.placeIsFixed(status),
+                    lostPlace: Buddy.placeIsLost(status), name: o.step === 'edit' ? o.partner.name : '',
                     limitGB: o.partner && o.partner.limitBytes ? String(o.partner.limitBytes / Buddy.GB) : '',
                     problems: [], error: '', busy: false, invitation: null, request: null, code: '', digits: '',
                     ownName: o.hostname || '', copied: false, removeData: '', accepted: false });
@@ -321,7 +327,7 @@
                 if (!got) return;
                 this.invitation = got;
                 this.step = 'code';
-                this.poll(() => this.look());
+                this.poll(() => this.look(), got.expires);
             },
 
             async look() {
@@ -365,6 +371,7 @@
                 const got = await this.attempt(() => Buddy.call(['join'], { code: this.code, name: this.ownName }));
                 if (!got) return;
                 this.digits = got.digits;
+                this.expires = got.expires;
                 this.code = '';
                 this.step = 'compare';
             },
@@ -373,10 +380,11 @@
                 this.step = 'waiting';
                 this.poll(async () => {
                     const got = await Buddy.call(['joined']);
+                    if (got.state === 'ended') this.fail(got.text);
                     if (got.state !== 'ready') return;
                     this.finish();
                     emit('hangar:repository-paired', { repo: got.repo, existing: got.existing });
-                });
+                }, this.expires);
             },
 
             // --- the end ----------------------------------------------------
@@ -414,12 +422,16 @@
                 return null;
             },
 
-            poll(fn) {
+            // Asks again after an error, until the code is over at `expires`: one lost
+            // answer must not end a pairing that two people are in the middle of.
+            poll(fn, expires) {
                 this.stop();
                 if (typeof root.setTimeout !== 'function') return;
                 const again = async () => {
                     const mine = this._timer;
-                    try { await fn(); } catch (e) { this.fail(errorText(e)); }
+                    try { await fn(); } catch (e) {
+                        if (!(Date.now() / 1000 < expires)) this.fail(errorText(e));
+                    }
                     if (this._timer === mine && mine !== null) this._timer = root.setTimeout(again, POLL_MS);
                 };
                 this._timer = root.setTimeout(again, 200);

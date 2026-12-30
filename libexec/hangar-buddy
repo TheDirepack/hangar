@@ -129,6 +129,15 @@ def room_for_new(space, held, live, spare):
     return max(min(space - held, live + spare), 0)
 
 
+def must_count_again(excess, space, full, working):
+    """Whether the server has to start again with a new limit. `excess` is how much more
+    it would still take than it should. That waits for the end of someone's work, but
+    not once the space or the disk is used up."""
+    if full and excess > SMALLEST:
+        return True
+    return not working and abs(excess) > max(space // 100, SMALLEST)
+
+
 def looks_wrong(removed, left, old_removed, old_left, key_removed, lost, kept):
     """Whether what disappeared within a day is more than a retention policy does.
 
@@ -163,12 +172,14 @@ def log(level, message, **fields):
 # ---- files --------------------------------------------------------------------
 
 
-def write_file(path, content, mode=0o600):
-    """Atomic and private from the first byte."""
+def write_file(path, content, mode=0o600, gid=None):
+    """Atomic and private from the first byte. With `gid`, that group may read it."""
     directory = os.path.dirname(path)
     fd, tmp = tempfile.mkstemp(dir=directory, prefix=".tmp-")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            if gid is not None and IS_ROOT:
+                os.fchown(fh.fileno(), 0, gid)
             os.fchmod(fh.fileno(), mode)
             fh.write(content)
             fh.flush()
@@ -703,10 +714,19 @@ def write_plain(dirfd, name, value):
 def tell(h, p):
     """What the buddy sees on their own screen, served as a file like any other."""
     st = read_state(p["id"])
+    free = h["spaceBytes"] - used_by_all()
+    if p.get("limitBytes"):
+        free = min(free, p["limitBytes"] - used(st))
     with home(h) as fd, folder("serve", p["id"], "info", start=fd) as top:
         write_plain(top, "config", {
-            "v": 2, "used": used(st), "free": max(h["spaceBytes"] - used_by_all(), 0),
+            "v": 2, "used": used(st), "free": max(free, 0), "over": over_limit(p, st),
             "holdDays": h["holdDays"], "lastReceived": st.get("lastReceived")})
+
+
+def disk_spare(h):
+    """How much of the disk may still be given away."""
+    disk = os.statvfs(home_of(h))
+    return max(disk.f_bavail * disk.f_frsize - max(GIB, disk.f_blocks * disk.f_frsize // 50), 0)
 
 
 def size_limit(h):
@@ -718,9 +738,7 @@ def size_limit(h):
     """
     states = [read_state(pid) for pid in known_ids()]
     live, held = sum(s.get("live", 0) for s in states), sum(s.get("held", 0) for s in states)
-    disk = os.statvfs(home_of(h))
-    spare = max(disk.f_bavail * disk.f_frsize - max(GIB, disk.f_blocks * disk.f_frsize // 50), 0)
-    room = room_for_new(h["spaceBytes"], held, live, spare)
+    room = room_for_new(h["spaceBytes"], held, live, disk_spare(h))
     folders = 0
     serve = os.path.join(home_of(h), "serve")
     objects = {os.path.join(serve, pid, "repo", b) for pid in known_ids() for b in BUCKETS}
@@ -734,15 +752,33 @@ def size_limit(h):
     return room + folders + 1
 
 
+def over_limit(p, st):
+    return bool(p.get("limitBytes")) and used(st) > p["limitBytes"]
+
+
+def allow_changes(h, pid, allowed):
+    """Whether the server can store and remove in this section. Reading always works, and
+    so do the locks that a restore needs.
+
+    rest-server knows one size for everybody and no user who may only read, so this
+    is done with the owner of the folders. It works at once, also for a running server.
+    """
+    uid, gid = account() or (0, 0)
+    owner, mode = uid if allowed or not IS_ROOT else 0, 0o755 if allowed else 0o555
+    with home(h) as fd, folder("serve", pid, "repo", start=fd) as repo:
+        for bucket in BUCKETS:
+            with folder(bucket, start=repo) as b:
+                info = os.fstat(b)
+                if (info.st_uid, stat.S_IMODE(info.st_mode)) != (owner, mode):
+                    set_owner(b, owner, gid, mode)
+
+
 def look_through(h, partners, now=None):
-    """Review everyone; return those whose files are safe, and who may come in."""
+    """Review everyone; return those whose files are safe, and why the others are not let in."""
     good, trouble = [], []
     for p in partners:
         try:
-            st = review(h, p, now)
-            limit = p.get("limitBytes")
-            if limit and used(st) > limit:
-                raise Problem("More than the limit for this buddy is stored.")
+            allow_changes(h, p["id"], not over_limit(p, review(h, p, now)))
             good.append(p)
         except (Problem, OSError) as e:
             trouble.append((p["id"], str(e)))
@@ -755,6 +791,7 @@ def look_through(h, partners, now=None):
 
 def put_back(h, p):
     """Undo every removal of the hold period."""
+    allow_changes(h, p["id"], True)
     with state(p["id"]) as st, home(h) as fd:
         gid, count = (account() or (0, 0))[1], 0
         with folder("serve", p["id"], "repo", start=fd) as repo, folder("held", p["id"], start=fd) as held:
@@ -814,6 +851,9 @@ def active(unit):
 
 def starting(unit):
     return systemctl("is-active", unit).stdout.strip() == "activating"
+
+
+SERVER_FILES = ("htpasswd", "cert.pem", "key.pem", "server.json")
 
 
 def server_dir():
@@ -931,11 +971,10 @@ After=%(server)s.socket
 [Service]
 User=%(account)s
 Group=%(account)s
-RuntimeDirectory=%(server)s
-RuntimeDirectoryMode=0750
 # As root and outside the sandbox: puts every file aside. If it fails, nobody gets in.
 ExecStartPre=+%(helper)s prepare
 ExecStart=%(helper)s serve
+ExecStopPost=+%(helper)s stopped
 BindPaths=%(serve)s:%(root)s/%(server)s/serve
 ReadWritePaths=%(root)s/%(server)s/serve
 # A large place on a slow disk takes a while to look through.
@@ -1030,23 +1069,42 @@ def close_door():
 def remove_units():
     if not any(os.path.exists(os.path.join(UNIT_DIR, n)) for n in ALL_UNITS):
         return
-    systemctl("stop", *ALL_UNITS[:9])       # the last can be the one that runs this
+    # Not the two that can be running this: one that stops itself never gets further.
+    systemctl("stop", *[n for n in ALL_UNITS if n not in (CODE + ".service", WATCH + ".service")])
     systemctl("disable", *[n for n in ALL_UNITS if not n.endswith(".service")])
     for name in ALL_UNITS:
         remove(os.path.join(UNIT_DIR, name))
     systemctl("daemon-reload")
     systemctl("reset-failed", *ALL_UNITS)
     shutil.rmtree(door_dir(), ignore_errors=True)
+    stopped()
+    for path in (os.path.join(server_dir(), "serve"), server_dir()):
+        with contextlib.suppress(OSError):
+            os.rmdir(path)
 
 
 # ---- on, off and the state in between ------------------------------------------------------
 
 
+def start_watch(problem=None):
+    """The timer that tries again. It starts before anything that can fail."""
+    if os.path.exists(os.path.join(UNIT_DIR, WATCH + ".timer")) and not active(WATCH + ".timer"):
+        systemctl("reset-failed", WATCH + ".timer", WATCH + ".service")
+        systemctl("start", WATCH + ".timer", problem=problem)
+
+
+def apply_or_say():
+    """The command. Whoever runs it, a unit of the host for example, learns of a failure."""
+    trouble = apply()
+    if trouble:
+        raise Problem("\n".join(dict.fromkeys(message for _, message in trouble)))
+
+
 def apply():
     """Make the machine match the settings. Safe to run at any time. Returns the trouble."""
     if not enabled():
-        switch_off()
-        return []
+        return switch_off()
+    start_watch()
     sending(True)
     try:
         h = load_host()
@@ -1059,6 +1117,10 @@ def apply():
             # Everyone is paused or cannot be read: shut, and nothing is taken away.
             close_door()
             return trouble
+        units = render(h, wanted)
+        if write_units({n: t for n, t in units.items() if n.startswith(WATCH)}):
+            systemctl("daemon-reload")
+        start_watch("Systemd refused")
         with home(h):
             pass            # and never make a new one: the disk may not be connected
         ids = ensure_account()
@@ -1071,7 +1133,6 @@ def apply():
                     st["owner"] = ids[0]
         os.makedirs(door_dir(), exist_ok=True)
         os.chmod(door_dir(), 0o755)
-        units = render(h, wanted)
         changed = write_units(units)
         if ARRIVED + ".path" not in units and os.path.exists(os.path.join(UNIT_DIR, ARRIVED + ".path")):
             systemctl("disable", "--now", ARRIVED + ".path")
@@ -1083,7 +1144,7 @@ def apply():
             systemctl("stop", *[n for n in ALL_UNITS[:5] if n.rsplit(".", 1)[0] in pairs])
             systemctl("enable", *[n for n in changed if n.endswith((".socket", ".path"))], WATCH + ".timer")
         # The path first: nothing is accepted that is not watched.
-        for name in ([ARRIVED + ".path"] if wanted else []) + [SERVER + ".socket", DOOR + ".socket", WATCH + ".timer"]:
+        for name in ([ARRIVED + ".path"] if wanted else []) + [SERVER + ".socket", DOOR + ".socket"]:
             if not active(name):
                 systemctl("reset-failed", name, name.rsplit(".", 1)[0] + ".service")
                 systemctl("start", name, problem="This machine cannot listen on port %d of %s. Is it in use?"
@@ -1107,9 +1168,14 @@ def good_partners():
 
 
 def switch_off():
-    """No listener, unit, account or timer is left. The stored data stays, for root only."""
+    """No listener, unit, account or timer is left. The stored data stays, for root only.
+    Returns the trouble, like apply()."""
     sending(False)
-    end_invite()
+    trouble = []
+    try:
+        end_invite()
+    except Problem as e:
+        trouble.append(("", str(e)))
     remove_units()
     sealed = True
     for pid in known_ids():
@@ -1124,6 +1190,7 @@ def switch_off():
             log("warning", "the stored data of a buddy could not be closed off", partner=pid, error=str(e))
     if sealed:
         drop_account()
+    return trouble
 
 
 def buddy_repos():
@@ -1148,6 +1215,10 @@ def jobs_for(repos):
     return out
 
 
+def job_timer(jid):
+    return "hangar-backup@%s.timer" % jid
+
+
 def timer_enabled(name):
     if WANTS_DIR:
         return os.path.lexists(os.path.join(WANTS_DIR, name))
@@ -1155,14 +1226,14 @@ def timer_enabled(name):
 
 
 def enable_timer(name):
+    """Whether it worked."""
     if not WANTS_DIR:
-        systemctl("enable", "--now", name)
-        return
+        return systemctl("enable", "--now", name).returncode == 0
     os.makedirs(WANTS_DIR, mode=0o755, exist_ok=True)
     remove(os.path.join(WANTS_DIR, name))
     os.symlink("../" + name, os.path.join(WANTS_DIR, name))
     systemctl("daemon-reload")
-    systemctl("start", name)
+    return systemctl("start", name).returncode == 0
 
 
 def disable_timer(name):
@@ -1177,24 +1248,32 @@ def disable_timer(name):
 def sending(on):
     """Pause the timers of the jobs that go to a buddy, and start the same ones again."""
     path = os.path.join(STATE_DIR, "paused-jobs")
-    if on:
-        if not os.path.exists(path):
-            return
+    try:
         with open(path, encoding="utf-8") as fh:
             paused = set(fh.read().split())
-        for jid, job in jobs_for(buddy_repos()).items():
-            if jid in paused and job.get("enabled") is not False:
-                enable_timer("hangar-backup@%s.timer" % jid)
-        remove(path)
-        return
-    jobs = [j for j in jobs_for(buddy_repos()) if timer_enabled("hangar-backup@%s.timer" % j)]
-    for jid in jobs_for(buddy_repos()):
-        systemctl("stop", "hangar-backup@%s.service" % jid)
-    if jobs:
+    except FileNotFoundError:
+        paused = set()
+    if on:
+        # A job that is not there now stays on the list: its repository may be in a store
+        # that is still locked.
+        left = set(paused)
+        for jid, job in jobs_for(buddy_repos()).items() if paused else ():
+            if jid in paused and (job.get("enabled") is False or enable_timer(job_timer(jid))):
+                left.discard(jid)
+    else:
+        jobs = jobs_for(buddy_repos())
+        left = paused | {j for j in jobs if timer_enabled(job_timer(j))}
         for jid in jobs:
-            disable_timer("hangar-backup@%s.timer" % jid)
+            systemctl("stop", "hangar-backup@%s.service" % jid)
+            if jid in left:
+                disable_timer(job_timer(jid))
+    if left == paused:
+        return
+    if left:
         os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
-        write_file(path, "\n".join(jobs) + "\n")
+        write_file(path, "\n".join(sorted(left)) + "\n")
+    else:
+        remove(path)
 
 
 # ---- certificates ---------------------------------------------------------------------------
@@ -1249,19 +1328,34 @@ def cert_digest(pem):
 
 
 def password_hash(password):
-    """The form rest-server reads. SHA-1 without a salt is only sound because the
-    password is never chosen by anyone: it is always 256 random bits."""
+    """The form rest-server reads. SHA-1 without a salt is only sound because no person
+    chooses the password: 256 random bits for a buddy, 192 for a code, which is good for
+    ten minutes."""
     return "{SHA}" + base64.b64encode(hashlib.sha1(password.encode("ascii")).digest()).decode("ascii")
 
 
 # ---- the server ------------------------------------------------------------------------
 
 
-def give(path, content):
+def give(name, content):
     """A file for the server: it may read, and not change it."""
-    write_file(path, content, 0o640)
-    if IS_ROOT:
-        os.chown(path, 0, account()[1])
+    write_file(os.path.join(server_dir(), name), content, 0o640, account()[1])
+
+
+def make_server_dir():
+    """What the server reads, in a folder of root. In one of its own the server could swap
+    a name while root writes there. So it is no RuntimeDirectory=, which systemd gives
+    to the account."""
+    os.makedirs(os.path.join(server_dir(), "serve"), mode=0o755, exist_ok=True)
+    with folder(server_dir()) as fd:
+        set_owner(fd, 0, account()[1], 0o750)
+
+
+def stopped():
+    """ExecStopPost, as root. By name and never recursive: the copies are mounted in here
+    while the server runs."""
+    for name in SERVER_FILES:
+        remove(os.path.join(server_dir(), name))
 
 
 def passwords(partners):
@@ -1282,7 +1376,7 @@ def refresh_passwords(h, partners):
     with open(path, encoding="ascii") as fh:
         if fh.read() == text:
             return
-    give(path, text)
+    give("htpasswd", text)
     systemctl("kill", "--signal=HUP", SERVER + ".service")
     time.sleep(0.2)
 
@@ -1304,12 +1398,11 @@ def prepare():
         pass
     partners, trouble = good_partners()
     good, more = look_through(h, [p for p in partners if not p["paused"]])
-    directory = os.path.realpath(server_dir())
-    give(os.path.join(directory, "htpasswd"), passwords(good))
-    give(os.path.join(directory, "cert.pem"), h["tlsCert"])
-    give(os.path.join(directory, "key.pem"), h["tlsKey"])
-    give(os.path.join(directory, "server.json"),
-         json.dumps({"limit": size_limit(h), "blocked": [pid for pid, _ in trouble + more]}))
+    make_server_dir()
+    give("htpasswd", passwords(good))
+    give("cert.pem", h["tlsCert"])
+    give("key.pem", h["tlsKey"])
+    give("server.json", json.dumps({"limit": size_limit(h), "blocked": [pid for pid, _ in trouble + more]}))
 
 
 def find_server():
@@ -1358,10 +1451,10 @@ def after_review(h, trouble):
     if sorted(running["blocked"]) != sorted(pid for pid, _ in trouble):
         systemctl("restart", "--no-block", SERVER + ".service")
         return
-    # The server counts what is removed as free, and here it is held. Not in the middle
-    # of someone's work, unless the space is used up.
-    drift = abs(size_limit(h) - running["limit"])
-    if drift > max(h["spaceBytes"] // 100, SMALLEST) and (not busy(h) or used_by_all() > h["spaceBytes"]):
+    # The server counts what is removed as free, and here it is held. And it counts once,
+    # while something else on this machine can fill the disk as well.
+    full = used_by_all() > h["spaceBytes"] or disk_spare(h) == 0
+    if must_count_again(running["limit"] - size_limit(h), h["spaceBytes"], full, busy(h)):
         systemctl("restart", "--no-block", SERVER + ".service")
 
 
@@ -1403,10 +1496,10 @@ def alerts_for(h, p, st, now):
         add("ended", "warning", "Your buddy has ended the pairing. The stored data is still here.")
     elif now - (st.get("lastReceived") or p.get("created") or now) > h["staleDays"] * DAY:
         add("stale", "warning", "No new copy for more than %d days." % h["staleDays"])
-    if p.get("limitBytes") and used(st) > p["limitBytes"]:
-        add("over", "danger", "Over the limit for this buddy, so they are not let in. Raise the limit to let them "
-            "back up, restore or clean up.")
-    elif p["id"] in read_blocked():
+    if over_limit(p, st):
+        add("over", "danger", "Over the limit for this buddy. They can still restore, but not back up or clean up "
+            "until you raise it.")
+    if p["id"] in read_blocked():
         add("blocked", "danger", "Files cannot be put aside, so this buddy is not let in. The journal has the reason.")
     return out
 
@@ -1423,12 +1516,14 @@ def watch():
     now = time.time()
     partners, trouble = good_partners()
     partners = [p for p in partners if not p["paused"]]
-    due = []
+    # Whoever is not let in is looked at every time. Left out, they would seem fine, and
+    # the server would start again to let them in, find the fault, and shut them out.
+    due, blocked = [], read_blocked()
     for p in partners:
         try:
             with home(h) as fd:
                 new = put_aside(p, fd)
-            if new or not 0 <= now - read_state(p["id"]).get("reviewed", 0) < REVIEW_EVERY or busy(h):
+            if new or p["id"] in blocked or not 0 <= now - read_state(p["id"]).get("reviewed", 0) < REVIEW_EVERY or busy(h):
                 due.append(p)
         except (Problem, OSError):
             due.append(p)           # and the review says why
@@ -1477,10 +1572,11 @@ def set_up(params):
         if key in params:
             h[key] = params[key]
     check_numbers(h)
-    if "place" not in h:
+    unused = not known_ids() and not open_invite()
+    if "place" not in h or (unused and params.get("place") not in (None, h["place"])):
         h["place"] = check_place(params.get("place"))
     elif params.get("place") not in (None, h["place"]):
-        raise Problem("The folder cannot be changed while Hangar uses it.")
+        raise Problem("The folder cannot be changed while it is in use. Unpair every buddy first.")
     wanted = params.get("addresses", h["addresses"])
     if not isinstance(wanted, list) or not wanted:
         raise Problem("Choose at least one address this machine listens on.")
@@ -1489,7 +1585,7 @@ def set_up(params):
         h["caCert"], h["caKey"] = make_authority()
     if h["addresses"] != before["addresses"]:
         h["tlsCert"], h["tlsKey"] = certify((h["caCert"], h["caKey"]), h["addresses"])
-    if "place" not in before:
+    if unused:
         make_place(h)
     store(host_path(), h)
     systemctl("stop", SERVER + ".service")
@@ -1534,19 +1630,38 @@ def pair_dir(h):
 
 
 def end_invite():
-    """Take the password of the code away, and what the pairing has left."""
+    """Take the password of the code away, and what the pairing has left.
+
+    A rest that cannot be removed is a Problem. The next pairing would find the request
+    of this one, so it must not start.
+    """
     remove(invite_path())
-    with contextlib.suppress(Problem):
-        h = load_host()
-        if h:
-            shutil.rmtree(pair_dir(h), ignore_errors=True)
+    h = load_host()
+    if not h:
+        return
+    try:
+        shutil.rmtree(pair_dir(h))
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        raise Problem("What the last pairing has left in %s cannot be removed. (%s)" % (pair_dir(h), e.strerror or e))
 
 
 def end_code():
     """The timer, ten minutes after a code was made, and the cancel button."""
-    end_invite()
-    if enabled():
-        apply()
+    try:
+        end_invite()
+    finally:
+        if enabled():
+            apply()             # the password goes, whatever is left of the folder
+
+
+def pairing_over():
+    """The same, where the state of the pairing is the answer and the rest is for the journal."""
+    try:
+        end_code()
+    except Problem as e:
+        log("warning", str(e))
 
 
 def digits(certificate_digest, request):
@@ -1558,7 +1673,12 @@ def digits(certificate_digest, request):
 
 def new_id(name):
     base = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:14].strip("-") or "buddy"
+    # Not one whose folder is still there: a new buddy would get the copy of an old one.
     taken, n, pid = set(known_ids()) | {"pair"}, 1, base
+    with contextlib.suppress(Problem, OSError), home(need_host()) as fd:
+        for part in ("serve", "held"):
+            with folder(part, start=fd) as d:
+                taken.update(os.listdir(d))
     while pid in taken:
         n += 1
         pid = "%s-%d" % (base, n)
@@ -1592,7 +1712,7 @@ def invite(params):
         for address in h["addresses"]:
             wait_for(address, h["port"], h["tlsCert"])
     except Problem:
-        end_code()
+        pairing_over()
         raise
     # Those of a VPN first: they also work when the other machine is somewhere else.
     vpn = {a["address"] for a in addresses() if a["vpn"]}
@@ -1666,11 +1786,11 @@ def invitation():
     request, conflict, finished = requests(h)
     if conflict:
         # Someone else had the code as well. Nobody can say which one is the buddy.
-        end_code()
+        pairing_over()
         return {"state": "conflict"}
     if code.get("accepted"):
         if finished:
-            end_code()
+            pairing_over()
         return {"state": "done" if finished else "accepted"}
     if not request:
         return {"state": "waiting", "expires": code["expires"]}
@@ -1751,13 +1871,16 @@ class Unreachable(Problem):
     pass
 
 
+CODE_IS_OVER = "The code is not valid any more. Ask for a new one."
+
+
 def leave_message(value, *args, **kwargs):
     body = json.dumps(value, sort_keys=True).encode()
     name = hashlib.sha256(body).hexdigest()
     path = kwargs.pop("folder")
     status, _ = ask("POST", *args[:2], path + "/keys/" + name, *args[2:], body=body, **kwargs)
     if status in (401, 403):
-        raise Problem("The code is not valid any more. Ask for a new one.")
+        raise Problem(CODE_IS_OVER)
     if status != 200:
         raise Problem("The other machine refused the request (%d)." % status)
     return bytes.fromhex(name)
@@ -1793,13 +1916,28 @@ def join(params):
     else:
         raise Problem(" ".join(trouble))
     os.makedirs(RUN_DIR, mode=0o700, exist_ok=True)
+    # The code was made a little earlier, so by then it is over for certain.
+    until = time.time() + CODE_SECONDS
     write_json(join_path(), {"address": address, "port": port, "pin": b64(pin), "secret": secret,
-                             "password": password, "request": name.hex()})
-    return {"digits": digits(pin, name)}
+                             "password": password, "request": name.hex(), "until": until})
+    return {"digits": digits(pin, name), "expires": until}
 
 
 def joined():
-    """The answer, once the other side has accepted: a repository for Hangar to add."""
+    """The answer, once the other side has accepted: a repository for Hangar to add.
+
+    "ended" is final. Until the code is over, a machine that does not answer is asked again:
+    accepting can start its server again, and a network has its moments.
+    """
+    try:
+        return fetch_answer()
+    except Unreachable:
+        return {"state": "pending"}
+    except Problem as e:
+        return {"state": "ended", "text": str(e)}
+
+
+def fetch_answer():
     require_enabled()
     try:
         j = read_json(join_path())
@@ -1809,8 +1947,12 @@ def joined():
     try:
         status, body = ask("GET", j["address"], j["port"], "/pair/config", "pair", j["secret"], pin=pin)
     except Unreachable:
+        if time.time() < j.get("until", 0):
+            raise
         raise Problem("The other side has closed the pairing, or its ten minutes are over. Ask for a new code.")
-    if status == 404:
+    if status in (401, 403):
+        raise Problem(CODE_IS_OVER)
+    if status == 404 or (status >= 500 and time.time() < j.get("until", 0)):
         return {"state": "pending"}
     try:
         a = json.loads(body.decode("utf-8"))
@@ -1883,9 +2025,10 @@ def peer(rid):
         info = json.loads(body.decode("utf-8")) if status == 200 else {}
         numbers = {k: info[k] for k in ("free", "used", "holdDays", "lastReceived")
                    if isinstance(info.get(k), (int, float)) and not isinstance(info[k], bool)}
+        over = info.get("over") is True
     except (ValueError, AttributeError, RecursionError):
-        numbers = {}
-    return dict(numbers, reachable=True)
+        numbers, over = {}, False
+    return dict(numbers, reachable=True, over=over)
 
 
 def leave(rid):
@@ -1899,7 +2042,7 @@ def leave(rid):
     if rid not in buddy_repos():
         raise Problem("That repository does not belong to a buddy.")
     for jid, job in jobs_for({rid}).items():
-        systemctl("disable", "--now", "hangar-backup@%s.timer" % jid)
+        disable_timer(job_timer(jid))
         systemctl("stop", "hangar-backup@%s.service" % jid)
         write_json(os.path.join(JOB_DIR, jid + ".json"), dict(job, enabled=False), 0o644)
     for suffix in (".json", ".key", ".env", ".pem"):
@@ -1949,26 +2092,32 @@ def acknowledge(pid):
 
 
 def forget_partner(pid, params):
-    """Unpair from the keeping side. Data goes only if the word for it was said."""
-    p, h = load_partner(pid), need_host()
-    delete = params.get("data") == "delete"
-    if not delete and params.get("data") != "keep":
+    """Unpair from the keeping side. Data goes only if the word for it was said.
+
+    It can be called again after it was interrupted, and goes on with what is left.
+    `leave` does not look at the data at all, for a disk that will not come back.
+    """
+    p, h, what = load_partner(pid), need_host(), params.get("data")
+    if what not in ("keep", "delete", "leave"):
         raise Problem("Say whether the stored data is kept or deleted.")
     base, kept = home_of(h), None
-    with home(h):
+    with home(h) if what != "leave" else contextlib.nullcontext():
         save_partner(dict(p, paused=True))
         apply()                             # the password is gone before the data is touched
         systemctl("stop", SERVER + ".service")
-        own_section(h, pid, None)
-        parts = [os.path.join(base, "serve", pid), os.path.join(base, "held", pid)]
-        if delete:
-            for path in parts:
-                shutil.rmtree(path)
-        else:
+        parts = [path for path in (os.path.join(base, "serve", pid), os.path.join(base, "held", pid))
+                 if what != "leave" and os.path.lexists(path)]
+        with contextlib.suppress(FileNotFoundError):
+            if parts:
+                own_section(h, pid, None)
+        if parts and what == "keep":
             kept = os.path.join(base, "ended", pid + time.strftime("-%Y%m%d-%H%M%S"))
             os.mkdir(kept, 0o700)
             for path in parts:
                 os.rename(path, os.path.join(kept, os.path.basename(os.path.dirname(path))))
+        elif parts:
+            for path in parts:
+                shutil.rmtree(path)
     for path in (partner_path(pid), state_path(pid), os.path.join(STATE_DIR, ".%s.lock" % pid)):
         remove(path)
     apply()
@@ -2037,7 +2186,7 @@ def status():
 
 COMMANDS = {
     # name: (function, whether it takes an id, whether it reads its settings from stdin)
-    "status": (status, False, False), "apply": (lambda: apply() and None, False, False),
+    "status": (status, False, False), "apply": (apply_or_say, False, False),
     "set-up": (set_up, False, True), "invite": (invite, False, True), "invitation": (invitation, False, False),
     "accept": (accept, False, True), "end-code": (end_code, False, False),
     "join": (join, False, True), "joined": (joined, False, False),
@@ -2046,7 +2195,7 @@ COMMANDS = {
     "acknowledge": (acknowledge, True, False), "remove": (forget_partner, True, True),
     # for the units
     "watch": (watch, False, False), "arrived": (arrived, False, False), "prepare": (prepare, False, False),
-    "serve": (serve, False, False),
+    "serve": (serve, False, False), "stopped": (stopped, False, False),
 }
 
 
