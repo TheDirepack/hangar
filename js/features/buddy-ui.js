@@ -31,6 +31,10 @@
         if (show) m.show(); else m.hide();
     }
 
+    function day(seconds) {
+        return new Date(seconds * 1000).toLocaleDateString(undefined, { day: 'numeric', month: 'long', year: 'numeric' });
+    }
+
     function ago(seconds) {
         if (!seconds) return 'never';
         return (Logbook && Logbook.formatRelative(seconds * 1000)) || 'unknown';
@@ -136,6 +140,13 @@
             stale(s) {
                 const t = this.lasts[s.repo];
                 return !!(s.jobs || []).length && (!t || Date.now() / 1000 - t > 7 * Buddy.DAY);
+            },
+
+            // Shown also when there is no alarm: only a person knows what their buddy meant.
+            goneText(p) {
+                const n = p.goneSnapshots;
+                const what = n + (n === 1 ? ' snapshot was' : ' snapshots were') + ' removed by them and can still be put back';
+                return p.goneFor ? what + '. The first is gone for good on ' + day(p.goneFor) + '.' : what + ', for as long as the warning is open.';
             },
 
             alertClass(a) { return 'alert py-2 px-3 small mb-2 alert-' + a.level; },
@@ -529,18 +540,20 @@
         '          <template x-for="a in p.alerts" :key="a.code">',
         '            <div :class="alertClass(a)" role="alert">',
         '              <span x-text="a.text"></span>',
-        '              <button type="button" class="btn btn-sm btn-outline-secondary ms-2" x-show="a.code === \'unusual\'"',
-        '                      :disabled="!!busy" @click="acknowledge(p)">It was intended</button>',
+        '              <button type="button" class="btn btn-sm btn-outline-secondary ms-2" x-show="a.code === \'unusual\' || a.code === \'barred\'"',
+        '                      :disabled="!!busy" @click="acknowledge(p)"',
+        '                      x-text="a.code === \'barred\' ? \'Let them in again\' : \'It was intended\'"></button>',
         '            </div>',
         '          </template>',
         '          <div class="d-flex align-items-start gap-3 flex-wrap">',
         '            <div class="flex-grow-1" style="min-width: 14rem">',
         '              <div x-text="p.name"></div>',
-        '              <div class="small text-secondary"><span x-text="size(p.live + p.held)"></span><span x-show="p.limitBytes"',
+        '              <div class="small text-secondary"><span x-text="size(p.live + p.held + (p.other || 0))"></span><span x-show="p.limitBytes"',
         '                x-text="\' of at most \' + size(p.limitBytes)"></span><span x-show="p.held"',
         '                x-text="\', of which \' + size(p.held) + \' was removed and is kept for a while\'"></span></div>',
         '              <div class="small text-secondary">Last copy: <span x-text="ago(p.lastReceived)"></span>,',
         '                <span x-text="p.snapshots"></span> snapshot(s)</div>',
+        '              <div class="small text-secondary" x-show="p.goneSnapshots" x-text="goneText(p)"></div>',
         '            </div>',
         '            <div class="d-flex gap-1 flex-wrap" role="group" :aria-label="\'Actions for \' + p.name">',
         '              <button type="button" class="btn btn-sm btn-outline-secondary" :disabled="!!busy" @click="edit(p)">Edit</button>',

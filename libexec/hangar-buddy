@@ -160,6 +160,32 @@ def looks_wrong(removed, left, old_removed, old_left, key_removed, lost, kept):
     return 0
 
 
+def wears_away(most_days, days, most, left, most_data, data):
+    """Whether what a buddy has stored became much less within the whole hold period.
+
+    looks_wrong() sees one day. This one sees the same done slowly. A retention that
+    runs as it always did lets old snapshots go as new ones grow old, so the number of
+    older days they are from stays about the same. So does the number of all snapshots, only
+    less so. 0 for no, or which reason.
+    """
+    if most_days - days >= 3 and days * 2 < most_days - 1:
+        return 1
+    if most - left >= 8 and left * 3 < most:
+        return 2
+    if most_data - data > 100 << 20 and data * 5 < most_data:
+        return 3
+    return 0
+
+
+def old_ones(days, live):
+    """How many older days still have a snapshot: days with two later ones on which something
+    arrived. Days without a backup make nothing older, as for a retention policy. And
+    days, not snapshots: a policy for hours keeps many of a day, for a while.
+    `days` are those of all snapshots, `live` of the ones that are still there."""
+    seen = sorted(set(days))
+    return len({d for d in live if d <= seen[-3]}) if len(seen) >= 3 else 0
+
+
 def may_pair(requests, expired, accepted, same_digits):
     """Whether a pairing may be accepted: one request, in time, and the one that was shown."""
     return requests == 1 and not expired and not accepted and same_digits
@@ -711,12 +737,12 @@ def review(h, p, now=None):
             # every few minutes would never be more than one at a time.
             seen = set(st.get("seen") or []) & set(gone)
             recent = {r: s for r, s in gone.items() if old.get(r, 0) < DAY and r not in seen}
-            if recent and not st.get("unusual"):
-                reason = unusual(recent, live, received, now)
-                if reason:
-                    st["unusual"] = {"at": now, "reason": reason}
-                    log("warning", "unusual removal by a buddy; nothing more is dropped until "
-                        "someone has looked at it", partner=p["id"], reason=reason)
+            reason = unusual(recent, live, received, now) if recent else None
+            slowly = worn_away(st, h, live, received, elapsed)
+            if not st.get("unusual") and (reason or slowly):
+                st["unusual"] = {"at": now, "reason": reason or slowly}
+                log("warning", "unusual removal by a buddy; nothing more is dropped until "
+                    "someone has looked at it", partner=p["id"], reason=reason or slowly)
             alarm = bool(st.get("unusual"))
             ages = {r: aged(int(old[r]), elapsed, alarm) if r in old else 0 for r in gone}
             for rel in [r for r, age in ages.items() if may_drop(age, h["holdDays"], alarm)]:
@@ -726,12 +752,32 @@ def review(h, p, now=None):
                 del ages[rel], gone[rel]
             st["seen"] = sorted(seen & set(gone))
 
+        waiting = [age for r, age in ages.items() if r.startswith("snapshots/")]
         st.update(reviewed=now, gone=ages, live=sum(live.values()), held=sum(gone.values()),
-                  heldFiles=len(gone), snapshots=sum(1 for r in live if r.startswith("snapshots/")))
+                  heldFiles=len(gone), snapshots=sum(1 for r in live if r.startswith("snapshots/")),
+                  goneSnapshots=len(waiting),
+                  goneFor=now + h["holdDays"] * DAY - max(waiting) if waiting and not alarm else None)
         if received:
             st["lastReceived"] = min(max(received.values()), now)
         st["other"] = other + noted
         return dict(st)
+
+
+def worn_away(st, h, live, received, elapsed):
+    """Why what is left is little beside the most there was in the hold period, or None."""
+    st["days"] = st.get("days", 0) + max(min(elapsed, DAY), 0) / DAY       # counted like the hold period
+    today = int(st["days"])
+    old = old_ones([int(t // DAY) for t in received.values()], [int(t // DAY) for r, t in received.items() if r in live])
+    now = [old, sum(1 for r in live if r.startswith("snapshots/")),
+           sum(size for r, size in live.items() if r.startswith("data/"))]
+    most = {d: v for d, v in (st.get("most") or {}).items() if int(d) >= today - h["holdDays"]}
+    most[str(today)] = [max(pair) for pair in zip(most.get(str(today), now), now)]
+    st["most"] = most
+    days, snapshots, data = (max(v[i] for v in most.values()) for i in range(3))
+    return [None, "in the last %d days, %d older days with a snapshot became %d" % (h["holdDays"], days, old),
+            "in the last %d days, %d snapshots became %d" % (h["holdDays"], snapshots, now[1]),
+            "most of the stored data was removed in the last %d days" % h["holdDays"]][
+                wears_away(days, old, snapshots, now[1], data, now[2])]
 
 
 def notes(p, fd, st, now):

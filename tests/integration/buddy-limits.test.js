@@ -120,6 +120,31 @@ print(json.dumps([[a["code"] for a in m["host_alerts"](h)], g["disk_spare"](h), 
         [[[], 4000, true], [['disk-low'], 900, true], [['disk-full'], 0, true], [['disk-full'], 0, false]]);
 }));
 
+test('a full place can still be thinned and restored from', { skip }, () => hosts(async (k, s) => {
+    const { repo, id } = pair(k, s, { spaceBytes: 100 * MB });
+    addRepo(s, repo);
+    restic(s, repo, ['init']);
+    for (const n of ['one', 'two', 'three']) {
+        fs.writeFileSync(s.at('src/' + n), crypto.randomBytes(25 * MB));
+        assert.equal(restic(s, repo, ['backup', s.at('src')]).status, 0);
+    }
+    fs.writeFileSync(s.at('src/four'), crypto.randomBytes(60 * MB));
+    const full = require('node:child_process').spawnSync('timeout', ['-s', 'INT', '15', 'restic', '-r', 'rest:' + repo.url, '--password-file',
+        s.at('etc/repos/' + repo.id + '.key'), '--cache-dir', s.at('cache'), 'backup', s.at('src')], { env: { ...s.env,
+        RESTIC_REST_USERNAME: repo.restUser, RESTIC_REST_PASSWORD: repo.restPassword, RESTIC_CACERT: repo.caCertFile } });
+    assert.notEqual(full.status, 0, 'more was stored than there is space');
+    k.watch(); later(k); k.watch();
+    fs.rmSync(s.at('src/four'));
+    const r = restic(s, repo, ['restore', 'latest', '--target', s.at('out')]);
+    assert.equal(r.status, 0, r.stderr);
+    restic(s, repo, ['unlock', '--remove-all']);
+    const f = restic(s, repo, ['forget', '--keep-last', '1', '--group-by', 'host']);
+    assert.equal(f.status, 0, f.stderr);
+    k.buddy(['arrived']);
+    assert.deepEqual([snapshots(s, repo).length, codes(k, 'Anna')], [1, []]);
+    assert.equal(k.buddy(['status']).partners.find((p) => p.id === id).goneSnapshots, 2);
+}));
+
 test('a file that goes away while it is counted is no fault', { skip }, () => hosts(async (k) => {
     fs.mkdirSync(k.at('box'));
     for (const n of ['a', 'b']) fs.writeFileSync(k.at('box/' + sha(n)), n);
@@ -158,4 +183,93 @@ test('a file that was removed and stored again takes its space once', { skip }, 
     }
     assert.equal(restic(s, repo, ['check', '--read-data']).status, 0);
 }));
+
+// Snapshots that arrive and go over months, with the clock of our choice. Only one of the
+// folders for data, so that a look is quick. `policy` says which of them stay.
+const months = (k, script) => JSON.parse(k.python(`import os, hashlib
+g = m["review"].__globals__
+g["BUCKETS"] = ["index", "keys", "snapshots", "data/00"]
+h, p = m["load_host"](), m["load_partner"]("anna")
+base = m["home_of"](h) + "/serve/anna/repo/"
+T0 = time.time() + 1000 * ${DAY}
+class Run:
+    def __init__(self): self.have, self.n, self.alarm = {}, 0, None
+    def add(self, t, size=100):
+        self.n += 1
+        name = hashlib.sha256(b"%d" % self.n).hexdigest()
+        for d, c in (("snapshots/", b"s"), ("data/00/", b"d" * size)):
+            with open(base + d + name, "wb") as fh: fh.write(c)
+            os.utime(base + d + name, (T0 + t, T0 + t))
+        self.have[name] = t
+    def drop(self, names):
+        for name in list(names):
+            del self.have[name]
+            for d in ("snapshots/", "data/00/"): os.unlink(base + d + name)
+    def look(self, t):
+        self.st = m["review"](h, p, T0 + t)
+        if self.st.get("unusual") and self.alarm is None: self.alarm = t / ${DAY}
+D, H = ${DAY}, 3600
+r = Run()
+${script}`));
+
+test('a sender that removes its old snapshots little by little is noticed before the first is gone for good', { skip }, () => {
+    // Never more than half of the older ones within a day. Half of them, then a day and a
+    // half of rest, and so on; or a few at a time.
+    // Also when all of them arrived on one day.
+    const ways = ['D, every=6, most=64', 'D, every=4, most=5', 'D, every=1, most=1', '600, every=6, most=64'];
+    return Promise.all(ways.map((way) => hosts(async (k, s) => {
+        pair(k, s);
+        const got = months(k, `
+def attack(apart, every, most):
+    for d in range(64): r.add(60 * D - (63 - d) * apart)
+    r.look(64 * D)
+    for i in range(1, 4 * 75):
+        t = 64 * D + i * 6 * H
+        if i % every == 0:
+            old = sorted((n for n in r.have if t - r.have[n] > 2.1 * D), key=r.have.get)
+            r.drop(old[:min(most, len(old) // 2)])
+        if i % 8 == 0 and apart == D: r.add(t)       # and it goes on with backups, to look alive
+        r.look(t)
+attack(${way})
+held = len(os.listdir(m["home_of"](h) + "/held/anna/snapshots"))
+print(json.dumps({"alarm": r.alarm, "stored": r.n, "held": held}))`);
+        assert.ok(got.alarm && got.alarm < 64 + 30, way + ': ' + JSON.stringify(got));
+        assert.equal(got.held, got.stored, way + ': something is gone for good');
+    })));
+});
+
+test('an ordinary retention raises no alarm, also after a holiday', { skip }, () => {
+    const keep = (rules) => `
+def keep(have, now):
+    stay, names = set(), sorted(have, key=have.get, reverse=True)
+    for size, count in ${rules}:
+        seen = []
+        for n in names:
+            key = int(have[n] // size) if size else n
+            if key not in seen:
+                seen.append(key)
+                if len(seen) > count: break
+                stay.add(n)
+    return stay`;
+    const policies = { 'last 1': '((0, 1),)', 'last 7': '((0, 7),)', 'last 30': '((0, 30),)',
+        'daily 7, weekly 4, monthly 6': '((D, 7), (7 * D, 4), (30 * D, 6))', 'hourly 24, daily 7, weekly 5': '((H, 24), (D, 7), (7 * D, 5))',
+        'daily 14': '((D, 14),)' };
+    return Promise.all(Object.entries(policies).map(([name, rules]) => hosts(async (k, s) => {
+        pair(k, s);
+        const got = months(k, keep(rules) + `
+often = 3 * H if "hourly" in "${name}" else D
+t, end = 0, 115 * D
+while t < end:
+    away = 60 * D <= t < 81 * D or 100 * D <= t < 104 * D
+    if not away:
+        r.add(t)
+        r.drop(set(r.have) - keep(r.have, t))
+    r.look(t)
+    last = t
+    t += often
+print(json.dumps({"alarm": r.alarm, "reason": (r.st.get("unusual") or {}).get("reason"), "gone": r.st["goneSnapshots"], "first": (r.st["goneFor"] or 0) - T0 - last, "left": len(r.have)}))`);
+        assert.equal(got.alarm, null, name + ': ' + JSON.stringify(got));
+        assert.ok(got.gone > 0 && got.first > 0 && got.first <= 30 * DAY, name + ': ' + JSON.stringify(got));
+    })));
+});
 
