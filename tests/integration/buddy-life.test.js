@@ -39,7 +39,7 @@ test('pair, back up, thin, lose the sender, pair again and restore', { skip }, (
     const inv = k.buddy(['invite'], { again: got.id });
     const asked = fresh.buddy(['join'], { code: inv.code });
     k.buddy(['accept'], { digits: asked.digits });
-    const back = fresh.buddy(['joined']).repo;
+    const back = fresh.buddy(['joined'], asked.pairing).repo;
     addRepo(fresh, back);
     const r = restic(fresh, back, ['restore', 'latest', '--target', fresh.at('out')]);
     assert.equal(r.status, 0, r.stderr);

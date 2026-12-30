@@ -66,15 +66,12 @@ test('a machine that does not answer is asked again until the code is over, and 
         const inv = k.buddy(['invite'], { name: 'Anna' });
         const asked = s.buddy(['join'], { code: inv.code });
         assert.ok(Math.abs(asked.expires - Date.now() / 1000 - 600) < 30);
-        const state = () => s.buddy(['joined']);
-        const saved = s.json('run/helper/join.json');
-        const change = (more) => s.write('run/helper/join.json', { ...saved, ...more });
-        change({ port: 1 });
+        const state = (more) => s.buddy(['joined'], { ...asked.pairing, ...more });
+        assert.deepEqual(state({ port: 1024 }), { state: 'pending' });
+        assert.match(state({ port: 1024, until: 1 }).text, /ten minutes are over/);
         assert.deepEqual(state(), { state: 'pending' });
-        change({ port: 1, until: 1 });
-        assert.match(state().text, /ten minutes are over/);
-        change({});
-        assert.deepEqual(state(), { state: 'pending' });
+        for (const bad of [{ pin: 'x' }, { address: '8.8.8.8' }, { password: 'a b' }, { port: '22' }, { request: null }])
+            assert.equal(state(bad).state, 'ended', JSON.stringify(bad));
         k.buddy(['end-code']);
         assert.deepEqual(state(), { state: 'ended', text: 'The code is not valid any more. Ask for a new one.' });
     }));
@@ -194,4 +191,35 @@ test('the addresses can change while the server is running, and nobody pairs aga
     assert.deepEqual([at('127.0.0.1'), at('[::1]')], [true, true]);
     k.buddy(['set-up'], { addresses: ['::1'] });
     assert.deepEqual([at('127.0.0.1'), at('[::1]')], [false, true]);
+}));
+
+test('the lasting password of a pairing is in no file before there is a repository', { skip }, () => hosts(async (k, s) => {
+    setUp(k);
+    const asked = s.buddy(['join'], { code: k.buddy(['invite'], { name: 'Anna' }).code });
+    k.buddy(['accept'], { digits: asked.digits });
+    // The dialog is closed here, and nobody asks for the answer.
+    const files = (dir) => fs.readdirSync(dir, { recursive: true, withFileTypes: true }).filter((e) => e.isFile())
+        .map((e) => fs.readFileSync(path.join(e.parentPath, e.name), 'latin1'));
+    assert.ok(!fs.existsSync(s.at('run/helper/join.json')));
+    assert.ok(asked.pairing.password.length > 40);
+    for (const text of files(s.dir)) assert.ok(!text.includes(asked.pairing.password));
+    // One that an earlier version has left goes away.
+    fs.mkdirSync(s.at('run/helper'), { recursive: true });
+    s.write('run/helper/join.json', { password: 'x' });
+    s.buddy(['apply']);
+    assert.ok(!fs.existsSync(s.at('run/helper/join.json')));
+}));
+
+test('a new first buddy gets a new authority, and those who are paired keep theirs', { skip }, () => hosts(async (k, s) => {
+    const ca = () => k.json('etc/buddy/_host.json').caCert;
+    const got = pair(k, s);
+    const first = ca();
+    k.buddy(['invite'], { name: 'Ben' });
+    k.buddy(['end-code']);
+    k.buddy(['invite'], { again: got.id });
+    k.buddy(['end-code']);
+    assert.equal(ca(), first);
+    k.buddy(['remove', got.id], { data: 'delete' });
+    pair(k, s);
+    assert.notEqual(ca(), first);
 }));

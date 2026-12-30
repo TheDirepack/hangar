@@ -312,3 +312,17 @@ test('mount puts the screen in once, and only where there is a place for it', ()
     assert.equal(html, Ui.TEMPLATE);
     assert.equal(Ui.mount({ getElementById: () => null }), false);
 });
+
+test('what the pairing needs stays in the dialog, and goes with it', () => page({
+    join: { digits: '1234', expires: Date.now() / 1000 + 600, pairing: { password: 'x' } }, joined: { state: 'pending' } }, async (h) => {
+    const d = Ui.hangarBuddyDialog();
+    await d.join();
+    d.same();
+    await h.tick();
+    assert.deepEqual(h.calls.at(-1), ['joined', { password: 'x' }]);
+    d.closed();
+    assert.equal(d.pairing, null);
+    await d.join();
+    d.finish();
+    assert.equal(d.pairing, null);
+}));

@@ -1101,6 +1101,7 @@ def apply():
         return switch_off()
     start_watch()
     sending(True)
+    remove(os.path.join(RUN_DIR, "join.json"))      # of an earlier version, with a password in it
     try:
         h = load_host()
         partners, trouble = good_partners()
@@ -1677,6 +1678,13 @@ def invite(params):
         name = check_name(params.get("name"))
         code = {"id": new_id(name), "name": name}
     end_invite()            # one at a time, and the newest counts
+    if not known_ids():
+        # Nobody trusts the authority of this machine yet, or any more. A new one is worth
+        # nothing to whoever has seen the old key.
+        h["caCert"], h["caKey"] = make_authority()
+        h["tlsCert"], h["tlsKey"] = certify((h["caCert"], h["caKey"]), h["addresses"])
+        store(host_path(), h)
+        systemctl("stop", SERVER + ".service")
     code.update(secret=secrets.token_urlsafe(24), expires=time.time() + CODE_SECONDS)
     os.makedirs(RUN_DIR, mode=0o700, exist_ok=True)
     ids = ensure_account()
@@ -1868,10 +1876,6 @@ def leave_message(value, *args, **kwargs):
     return bytes.fromhex(name)
 
 
-def join_path():
-    return os.path.join(RUN_DIR, "join.json")
-
-
 def join(params):
     require_enabled()
     code = "".join(str(params.get("code") or "").split())
@@ -1897,44 +1901,47 @@ def join(params):
             trouble.append(str(e))
     else:
         raise Problem(" ".join(trouble))
-    os.makedirs(RUN_DIR, mode=0o700, exist_ok=True)
     # The code was made a little earlier, so by then it is over for certain.
     until = time.time() + CODE_SECONDS
-    write_json(join_path(), {"address": address, "port": port, "pin": b64(pin), "secret": secret,
-                             "password": password, "request": name.hex(), "until": until})
-    return {"digits": digits(pin, name), "expires": until}
+    # The dialog keeps this, and nothing else does: the password in it is the lasting one,
+    # and a file would stay behind when the dialog is closed.
+    return {"digits": digits(pin, name), "expires": until, "pairing": {
+        "address": address, "port": port, "pin": b64(pin), "secret": secret,
+        "password": password, "request": name.hex(), "until": until}}
 
 
-def joined():
+def joined(j):
     """The answer, once the other side has accepted: a repository for Hangar to add.
 
     "ended" is final. Until the code is over, a machine that does not answer is asked again:
     accepting can start its server again, and a network has its moments.
     """
     try:
-        return fetch_answer()
+        return fetch_answer(j)
     except Unreachable:
         return {"state": "pending"}
     except Problem as e:
         return {"state": "ended", "text": str(e)}
 
 
-def fetch_answer():
+def fetch_answer(j):
     require_enabled()
     try:
-        j = read_json(join_path())
-    except (OSError, ValueError):
+        pin, address, until = unb64(j["pin"]), check_address(j["address"]), float(j["until"])
+        whole(j["port"], 1024, 65535, "The port")
+        if len(pin) != 32 or not all(re.fullmatch(r"[A-Za-z0-9_-]{32,64}", j[k]) for k in ("secret", "password", "request")):
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
         raise Problem("There is no pairing under way.")
-    pin = unb64(j["pin"])
     try:
-        status, body = ask("GET", j["address"], j["port"], "/pair/config", "pair", j["secret"], pin=pin)
+        status, body = ask("GET", address, j["port"], "/pair/config", "pair", j["secret"], pin=pin)
     except Unreachable:
-        if time.time() < j.get("until", 0):
+        if time.time() < until:
             raise
         raise Problem("The other side has closed the pairing, or its ten minutes are over. Ask for a new code.")
     if status in (401, 403):
         raise Problem(CODE_IS_OVER)
-    if status == 404 or (status >= 500 and time.time() < j.get("until", 0)):
+    if status == 404 or (status >= 500 and time.time() < until):
         return {"state": "pending"}
     try:
         a = json.loads(body.decode("utf-8"))
@@ -1967,12 +1974,11 @@ def fetch_answer():
         raise Problem("The repository cannot be stored in %s. If it is a locked store, unlock it. (%s)"
                       % (REPO_DIR, e))
     url = "https://%s:%d/%s/repo/"
-    repo.update(kind="rest", buddy=True, url=url % (host(j["address"]), port, user),
+    repo.update(kind="rest", buddy=True, url=url % (host(address), port, user),
                 restUser=user, restPassword=j["password"], caCertFile=ca_path)
     with contextlib.suppress(Problem):
-        leave_message({"v": 1, "done": j["request"]}, j["address"], j["port"], "pair", j["secret"],
+        leave_message({"v": 1, "done": j["request"]}, address, j["port"], "pair", j["secret"],
                       folder="/pair", pin=pin)
-    remove(join_path())
     return {"state": "ready", "repo": repo, "existing": existing}
 
 
@@ -2171,7 +2177,7 @@ COMMANDS = {
     "status": (status, False, False), "apply": (apply_or_say, False, False),
     "set-up": (set_up, False, True), "invite": (invite, False, True), "invitation": (invitation, False, False),
     "accept": (accept, False, True), "end-code": (end_code, False, False),
-    "join": (join, False, True), "joined": (joined, False, False),
+    "join": (join, False, True), "joined": (joined, False, True),
     "peer": (peer, True, False), "leave": (leave, True, False),
     "update": (update, True, True), "put-back": (restore_removed, True, False),
     "acknowledge": (acknowledge, True, False), "remove": (forget_partner, True, True),

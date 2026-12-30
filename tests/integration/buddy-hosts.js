@@ -18,8 +18,8 @@ const skip = !have('restic', 'version') || !have('rest-server', '--version') || 
     ? 'restic, rest-server or openssl is not installed' : false;
 
 // The test files run at the same time, so each has a range of its own, whatever its pid.
-const FILES = ['life', 'pairing', 'port', 'storage'];
-let nextPort = 20000 + (process.pid % 20) * 400 +
+const FILES = ['life', 'pairing', 'port', 'storage', 'limits', 'relay'];
+let nextPort = 20000 + (process.pid % 12) * 600 +
     100 * FILES.findIndex((f) => process.argv.some((a) => a.endsWith('buddy-' + f + '.test.js')));
 const DAY = 86400;
 
@@ -51,6 +51,12 @@ class Host {
         const r = this.raw(args, input);
         assert.equal(r.status, 0, args.join(' ') + ': ' + r.stderr);
         return r.stdout ? JSON.parse(r.stdout) : null;
+    }
+    // The timer runs every minute, and most of the time finds that nothing has changed. This
+    // is the visit after ten minutes.
+    watch() {
+        fs.rmSync(this.at('run/helper/last-look.json'), { force: true });
+        this.buddy(['watch']);
     }
     refused(args, pattern, input) {
         const r = this.raw(args, input);
@@ -86,9 +92,9 @@ function pair(keeper, sender, { name = 'Anna', ...extra } = {}) {
     assert.equal(seen.state, 'request');
     assert.equal(seen.name, 'Sender <b>');
     assert.equal(seen.digits, asked.digits, 'the two screens show different digits');
-    assert.equal(sender.buddy(['joined']).state, 'pending');
+    assert.equal(sender.buddy(['joined'], asked.pairing).state, 'pending');
     keeper.buddy(['accept'], { digits: seen.digits });
-    const got = sender.buddy(['joined']);
+    const got = sender.buddy(['joined'], asked.pairing);
     assert.equal(got.state, 'ready');
     assert.equal(keeper.buddy(['invitation']).state, 'done');
     return Object.assign(got, { id: inv.id, code: inv.code });
@@ -125,6 +131,7 @@ async function hosts(fn, on) {
     const sender = new Host(root, 'sender', on);
     try { await fn(keeper, sender); } finally {
         keeper.stop();
+        spawnSync('chmod', ['-R', 'u+w', root]);        // the folders of someone who may change nothing
         fs.rmSync(root, { recursive: true, force: true });
     }
 }

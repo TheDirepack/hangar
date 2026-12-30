@@ -228,6 +228,7 @@
             code: '',
             ownName: '',
             digits: '',
+            pairing: null,          // the password in it is nowhere else, and gone with the dialog
             expires: 0,
             copied: false,
             removeData: '',
@@ -371,6 +372,7 @@
                 const got = await this.attempt(() => Buddy.call(['join'], { code: this.code, name: this.ownName }));
                 if (!got) return;
                 this.digits = got.digits;
+                this.pairing = got.pairing;
                 this.expires = got.expires;
                 this.code = '';
                 this.step = 'compare';
@@ -379,7 +381,7 @@
             same() {
                 this.step = 'waiting';
                 this.poll(async () => {
-                    const got = await Buddy.call(['joined']);
+                    const got = await Buddy.call(['joined'], this.pairing);
                     if (got.state === 'ended') this.fail(got.text);
                     if (got.state !== 'ready') return;
                     this.finish();
@@ -397,6 +399,7 @@
 
             finish() {
                 this.stop();
+                this.pairing = null;
                 this.step = '';
                 modal(false);
                 emit('hangar:buddy-changed');
@@ -413,6 +416,7 @@
             // An accepted one is followed to its end, so that the code is not good for
             // longer than it is needed.
             closed() {
+                this.pairing = null;
                 if (this.accepted) { this.step = ''; return null; }
                 this.stop();
                 const open = this.invitation && (this.step === 'code' || this.step === 'request');
