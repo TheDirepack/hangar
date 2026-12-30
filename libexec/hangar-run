@@ -2870,6 +2870,15 @@ def run_job(argv, run):
     if plan["forget"]:
         snapshots = list_snapshots(plan["unmarked"], env)
         own = plan["own"]
+        # Tags alone may let go of the newest snapshot, and every other policy keeps it.
+        keeps_newest = any(arg.startswith("--keep-") and arg != "--keep-tag" for arg in plan["forget"])
+        if repo.get("buddy") and keeps_newest and snapshots is not None and last_complete and \
+                last_complete.get("repository") == repository and last_complete.get("snapshot") and \
+                not any(s.get("id") == last_complete["snapshot"] for s in snapshots):
+            # restic cannot tell an older state of a repository from the newest one.
+            record["missing"] = last_complete["snapshot"]
+            log("warning", "the last snapshot is not at the buddy any more. If nobody here removed it, "
+                "an older state of the copy was put back there", snapshot=last_complete["snapshot"])
         if look_for_twin(memory, snapshots, own, started):
             record["same_name"] = own["host"]
             log("warning", "another machine with the same host name has a job with the same id in this "

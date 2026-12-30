@@ -326,3 +326,14 @@ test('what the pairing needs stays in the dialog, and goes with it', () => page(
     d.finish();
     assert.equal(d.pairing, null);
 }));
+
+test('the screen says what was removed and until when it can come back, and a last snapshot that is gone', () => page({
+    status: STATUS, peer: { reachable: true } }, async () => {
+    Config.readState = async () => ({ last_complete: { finished: 1000 }, missing: 'abc' });
+    const c = Ui.hangarBuddyUi();
+    await c.init();
+    await c.onScreenChange('buddy');
+    assert.equal(c.missing['buddy-attic'], true);
+    assert.match(c.goneText({ goneSnapshots: 3, goneFor: 1893456000 }), /^3 snapshots were removed .* The first is gone for good on .*20(29|30)/);
+    assert.match(c.goneText({ goneSnapshots: 1, goneFor: null }), /^1 snapshot was removed .* as long as the warning is open/);
+}));

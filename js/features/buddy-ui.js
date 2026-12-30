@@ -53,6 +53,7 @@
             status: { host: null, alerts: [], partners: [], sends: [], addresses: [], server: true },
             peers: {},
             lasts: {},
+            missing: {},
             error: '',
             notice: '',
 
@@ -104,6 +105,7 @@
             async loadSend(s) {
                 const states = await Promise.all((s.jobs || []).map((id) => Config.readState(id).catch(() => null)));
                 this.lasts = Object.assign({}, this.lasts, { [s.repo]: Buddy.lastComplete(states) });
+                this.missing = Object.assign({}, this.missing, { [s.repo]: states.some((x) => !!(x && x.missing)) });
                 let peer;
                 try {
                     peer = await Buddy.call(['peer', s.repo]);
@@ -490,6 +492,8 @@
         '              <div class="small text-secondary" x-show="s.jobs.length">',
         '                Last complete backup: <span x-text="ago(lasts[s.repo])"></span>',
         '                <span class="badge text-bg-warning ms-1" x-show="stale(s)">Too long ago</span></div>',
+        '              <div class="alert alert-warning py-1 px-2 my-1 small" role="alert" x-show="missing[s.repo]">Your last snapshot',
+        '                is not there any more. If you did not remove it, an older state of your copy was put back at your buddy.</div>',
         '              <div class="small" x-show="s.ready && !s.jobs.length">No job sends anything here yet.</div>',
         '              <div class="small" x-show="!s.ready">The repository has no password yet.</div>',
         '              <div class="small" x-show="peer(s) && !peer(s).reachable" x-text="peer(s) && peer(s).text"></div>',

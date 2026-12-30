@@ -152,3 +152,22 @@ test('the exit code of restic stays, and a stop still removes its lock', { skip 
     assert.equal(locks(), 0, 'the lock is still there');
     await nothingLeft(s);
 }));
+
+test('an older state of the copy is noticed after the next backup', { skip }, () => hosts(async (k, s) => {
+    const { repo } = pair(k, s);
+    addRepo(s, repo);
+    s.write('etc/jobs/nightly.json', { ...s.json('etc/jobs/nightly.json'), retention: { last: 10 } });
+    restic(s, repo, ['init']);
+    const run = (text) => { fs.writeFileSync(s.at('src/f'), text); const r = backup(s); assert.equal(r.status, 0, r.stderr); return s.json('state/nightly.json'); };
+    run('one');
+    const place = k.at('place/hangar-buddy/serve/anna/repo');
+    fs.cpSync(place, k.at('old'), { recursive: true });
+    const second = run('two');
+    assert.equal(second.missing, undefined);
+    k.systemctl('stop', 'hangar-buddy-server.service');
+    for (const f of fs.readdirSync(place)) fs.rmSync(path.join(place, f), { recursive: true, force: true });
+    fs.cpSync(k.at('old'), place, { recursive: true });
+    assert.equal(run('three').missing, second.snapshot);
+    assert.equal(run('four').missing, undefined, 'it is said again and again');
+    assert.equal(snapshots(s, repo).length, 3);
+}));
