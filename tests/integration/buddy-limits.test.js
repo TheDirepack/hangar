@@ -294,3 +294,13 @@ test('one address cannot take all places at the door', { skip }, () => hosts(asy
     all.forEach((c) => c.destroy());
 }));
 
+test('a folder that others may write to is refused', { skip }, () => hosts(async (k) => {
+    fs.mkdirSync(k.at('open/inside'), { recursive: true });
+    fs.chmodSync(k.at('open'), 0o777);
+    for (const place of ['open', 'open/inside']) {
+        const r = k.raw(['set-up'], { addresses: ['127.0.0.1'], spaceBytes: 100 * MB, place: k.at(place) });
+        assert.match(r.stderr, /Others may write to .*open/);
+    }
+    fs.chmodSync(k.at('open'), 0o1777);
+    setUp(k, { place: k.at('open/inside') });
+}));

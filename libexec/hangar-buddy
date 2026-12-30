@@ -1862,6 +1862,16 @@ def check_place(place):
         raise Problem("The folder is a link to one whose name cannot be used.")
     if not os.path.isdir(place):
         raise Problem("The folder %s does not exist." % place)
+    at = place
+    while True:
+        info = os.stat(at)
+        open_to = info.st_mode & 0o002 or (info.st_mode & 0o020 and info.st_gid not in (0, os.getegid()))
+        if info.st_uid not in (0, os.geteuid()) or (open_to and not info.st_mode & stat.S_ISVTX):
+            raise Problem("Others may write to %s, so they could take the copies away or put something in their "
+                          "place. Choose a folder that only root can change." % at)
+        if at == "/":
+            break
+        at = os.path.dirname(at)
     try:
         with tempfile.TemporaryDirectory(dir=place, prefix=".hangar-buddy-") as d:
             path = os.path.join(d, "a")
