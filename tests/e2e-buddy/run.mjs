@@ -62,7 +62,7 @@ async function step(name, fn) {
 // --- the page --------------------------------------------------------------
 
 const pages = {};
-async function login(browser, host) {
+async function login(browser, host, again = 2) {
     if (pages[host]) await pages[host].context().close();
     const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 }, ignoreHTTPSErrors: true });
     const page = pages[host] = await ctx.newPage();
@@ -79,13 +79,13 @@ async function login(browser, host) {
         await page.locator('button:has-text("Administrative access")').first().waitFor();
     }
     await page.goto(url + '/hangar');
-    try { return await frame(host, 10000); } catch (e) {
-        // Right after the rights have changed, Cockpit sometimes never finishes sending a
-        // file of the page. A person reloads.
-        console.log(`      (${host}: Cockpit did not finish the page, loaded again)`);
-        await page.reload();
-        return frame(host);
+    // Right after the rights have changed on a fresh machine, Cockpit sometimes never
+    // finishes sending a file of the page. A person signs in again.
+    if (again) try { return await frame(host, 10000); } catch (e) {
+        console.log(`      (${host}: Cockpit did not finish the page, signed in again)`);
+        return login(browser, host, again - 1);
     }
+    return frame(host);
 }
 async function frame(host, timeout = 30000) {
     const f = pages[host].frameLocator('iframe[name$="/hangar"]');
