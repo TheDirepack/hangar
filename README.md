@@ -273,6 +273,19 @@ snapshots are gone. A file that was removed within seconds of its arrival may no
 been put aside yet. One buddy without a limit can use up the shared space, which delays the
 backups of the others and touches none of their copies.
 
+Four things to know:
+
+- **Look at the Buddy screen once in each hold period.** Somebody who took over a sender
+  and removes old snapshots slowly, while adding new ones that are worth nothing, looks
+  like an ordinary retention. The screen says how many removed snapshots are held and when
+  the first is gone for good.
+- **Prefer a VPN to a LAN.** An address can have a few connections without a password, and
+  someone new always gets in before old ones. But a machine with very many addresses, as on
+  a LAN with IPv6, can still make it hard to connect.
+- **After a break-in at the machine that keeps copies**, unpair everyone there, keep the
+  data, and pair again. With nobody paired, the next code comes with a new certificate.
+- **The rescue image has no relay.** Started from it, restic talks to the buddy directly.
+
 ### Who cleans up, and when
 
 The key never leaves the sender, so only the sender can thin its snapshots: the
