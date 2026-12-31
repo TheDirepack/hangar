@@ -718,8 +718,10 @@ def review(h, p, now=None):
                   heldFiles=len(gone), snapshots=sum(1 for r in live if r.startswith("snapshots/")),
                   goneSnapshots=len(waiting),
                   goneFor=now + h["holdDays"] * DAY - max(waiting) if waiting and not alarm else None)
-        if received:
-            st["lastReceived"] = min(max(received.values()), now)
+        # A date in the future is from a time when the clock was wrong, and says nothing.
+        past = [t for t in received.values() if t <= now + 60]
+        if past:
+            st["lastReceived"] = max(past)
         st["other"] = other
         return dict(st)
 
@@ -1946,7 +1948,10 @@ def arrived():
 
 def host_alerts(h):
     out, share = [], used_by_all() / h["spaceBytes"]
-    free, reserve = disk_room(h)
+    try:
+        free, reserve = disk_room(h)
+    except OSError:
+        return [{"code": "gone", "level": "danger", "text": "The disk with the copies is not there."}]
     if free <= reserve:
         out.append({"code": "disk-full", "level": "danger", "text": "The disk with the copies is almost full, so new "
                     "backups are refused. The last of it is kept for this machine."})

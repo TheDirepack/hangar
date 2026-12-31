@@ -160,6 +160,33 @@ test('small files count with what they take, and there is an end to their number
     c.end();
 }));
 
+test('the owner hears of a disk that fills up before it is full, and one that is gone is no crash', { skip }, () => hosts(async (k, s) => {
+    pair(k, s);
+    const at = (free) => JSON.parse(k.python(`g = m["host_alerts"].__globals__
+g["disk_room"] = lambda h: (${free}, 1000)
+h = m["load_host"]()
+print(json.dumps([[a["code"] for a in m["host_alerts"](h)], g["disk_spare"](h)]))`));
+    assert.deepEqual([at(5000), at(1900), at(900)], [[[], 4000], [['disk-low'], 900], [['disk-full'], 0]]);
+    fs.renameSync(k.at('place/hangar-buddy'), k.at('unplugged'));
+    for (let i = 0; i < 2; i++) k.buddy(['watch']);
+    assert.equal(k.python(`print(m["host_alerts"](m["load_host"]())[0]["code"])`).trim(), 'gone');
+    fs.renameSync(k.at('unplugged'), k.at('place/hangar-buddy'));
+}));
+
+test('a copy that came while the clock was ahead does not hide that none has come since', { skip }, () => hosts(async (k, s) => {
+    pair(k, s);
+    const got = k.python(`import os
+h, p, D, T = m["load_host"](), m["load_partner"]("anna"), ${DAY}, time.time()
+def put(t):
+    path = m["home_of"](h) + "/serve/anna/repo/snapshots/" + "%064x" % int(t)
+    open(path, "w").close(); os.utime(path, (t, t))
+def codes(t): return [a["code"] for a in m["alerts_for"](h, p, m["review"](h, p, t), t)]
+put(T); put(T + 300 * D)
+m["review"](h, p, T + 300 * D)
+print(json.dumps([codes(T + d * D) for d in (1, 8, 60)]))`);
+    assert.deepEqual(JSON.parse(got), [[], ['stale'], ['stale']]);
+}));
+
 test('a full place can still be thinned and restored from', { skip }, () => hosts(async (k, s) => {
     const { repo, id } = pair(k, s, { spaceBytes: 100 * MB });
     addRepo(s, repo);
