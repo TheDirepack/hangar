@@ -310,24 +310,25 @@ test('an ordinary retention raises no alarm, also after a holiday', { skip }, ()
 def keep(have, now):
     stay, names = set(), sorted(have, key=have.get, reverse=True)
     for size, count in ${rules}:
+        if not count: stay |= {n for n in names if have[n] >= have[names[0]] - size}
         seen = []
         for n in names:
             key = int(have[n] // size) if size else n
-            if key not in seen:
+            if count and key not in seen:
                 seen.append(key)
                 if len(seen) > count: break
                 stay.add(n)
     return stay`;
-    const policies = { 'last 1': '((0, 1),)', 'last 7': '((0, 7),)', 'last 30': '((0, 30),)',
+    const policies = { 'last 1': '((0, 1),)', 'last 7': '((0, 7),)', 'last 30': '((0, 30),)', 'last 48, hourly': '((0, 48),)', 'last 30, hourly': '((0, 30),)',
         'daily 7, weekly 4, monthly 6': '((D, 7), (7 * D, 4), (30 * D, 6))', 'hourly 24, daily 7, weekly 5': '((H, 24), (D, 7), (7 * D, 5))',
-        'daily 14': '((D, 14),)' };
+        'daily 14': '((D, 14),)', 'the last 30 days': '((30 * D, 0),)', 'the last 7 days, then thin, hourly': '((7 * D, 0), (D, 30), (30 * D, 12))' };
     return Promise.all(Object.entries(policies).map(([name, rules]) => hosts(async (k, s) => {
         pair(k, s);
         const got = months(k, keep(rules) + `
 often = 3 * H if "hourly" in "${name}" else D
-t, end = 0, 115 * D
+t, end = 0, 118 * D
 while t < end:
-    away = 60 * D <= t < 81 * D or 100 * D <= t < 104 * D
+    away = 40 * D <= t < 54 * D or 70 * D <= t < 105 * D or 109 * D <= t < 112 * D
     if not away:
         r.add(t)
         r.drop(set(r.have) - keep(r.have, t))
@@ -339,6 +340,31 @@ print(json.dumps({"alarm": r.alarm, "reason": (r.st.get("unusual") or {}).get("r
         assert.ok(got.gone > 0 && got.first > 0 && got.first <= 30 * DAY, name + ': ' + JSON.stringify(got));
     })));
 });
+
+test('a break explains only as much as it was long, and only once', { skip }, () => hosts(async (k, s) => {
+    pair(k, s);
+    const got = (script) => months(k, `
+for d in range(64): r.add(d * D)
+r.look(64 * D)
+r.add(70 * D)
+old = sorted(r.have, key=r.have.get)
+${script}
+print(json.dumps(r.alarm))`);
+    const reset = `import shutil
+for d in ("serve/anna/repo/", "held/anna/"):
+    for b in ("snapshots/", "data/00/"):
+        path = m["home_of"](h) + "/" + d + b
+        for n in os.listdir(path): os.unlink(path + n)
+os.unlink(m["state_path"]("anna"))
+`;
+    assert.equal(got('r.drop(old[:8]); r.look(70 * D + 60)'), null);
+    assert.notEqual(got(reset + `r = Run()
+for d in range(64): r.add(d * D)
+r.look(64 * D)
+r.add(70 * D)
+old = sorted(r.have, key=r.have.get)
+for i in range(8): r.drop(old[8 * i:8 * i + 8]); r.look(70 * D + 60 * i)`), null);
+}));
 
 test('nobody without a password keeps a buddy out, or takes a connection from one', { skip }, () => hosts(async (k, s) => {
     const { repo } = pair(k, s);

@@ -140,15 +140,17 @@ def may_store(size, room, files, spare):
     return files > 0 and size <= room and size <= spare
 
 
-def looks_wrong(removed, left, old_removed, old_left, key_removed, lost, kept):
+def looks_wrong(removed, left, most, old_removed, old_left, key_removed, lost, kept):
     """Whether what disappeared within a day is more than a retention policy does.
 
     A policy thins what is young, many a day if the backup runs often, and lets go of
-    old snapshots one by one. The answer is a number: 0 for no, or which reason.
+    old snapshots one by one. One that keeps the last thirty lets many go that are a few
+    days old, but then there are as many as before: `most` within the hold period. The
+    answer is a number: 0 for no, or which reason.
     """
     if removed > 0 and left == 0:
         return 1
-    if old_removed >= 3 and old_removed > old_left:
+    if old_removed >= 3 and old_removed > old_left and left * 3 < most * 2:
         return 2
     if key_removed:
         return 3
@@ -181,6 +183,15 @@ def old_ones(days, live):
     `days` are those of all snapshots, `live` of the ones that are still there."""
     seen = sorted(set(days))
     return len({d for d in live if d <= seen[-3]}) if len(seen) >= 3 else 0
+
+
+def after_a_break(days, gone):
+    """Whether a break explains that everything from the days `gone` was removed. A policy
+    that keeps the last thirty days lets go of as many days at once as the break was long.
+    `days` are those on which something arrived, and the break is before the last of them."""
+    seen = sorted(set(days))
+    pause = seen[-1] - seen[-2] if len(seen) >= 2 else 0
+    return pause >= 2 and len(set(gone)) <= pause + 1
 
 
 def may_pair(requests, expired, accepted, same_digits):
@@ -644,7 +655,7 @@ def put_aside(p, fd):
     return count
 
 
-def unusual(gone, live, received, now):
+def unusual(gone, live, most, received, now):
     """Why what disappeared within a day needs a look, or None."""
     def snapshots(files, old):
         return sum(1 for r in files if r.startswith("snapshots/") and
@@ -658,7 +669,7 @@ def unusual(gone, live, received, now):
             "%d of %d older snapshots were removed within a day" % (removed, removed + left),
             "a key of the repository was removed",
             "most of the stored data was removed within a day"][
-        looks_wrong(snapshots(gone, False), snapshots(live, False), removed, left,
+        looks_wrong(snapshots(gone, False), snapshots(live, False), most, removed, left,
                     any(r.startswith("keys/") for r in gone), data(gone), data(live))]
 
 
@@ -697,8 +708,11 @@ def review(h, p, now=None):
             # every few minutes would never be more than one at a time.
             seen = set(st.get("seen") or []) & set(gone)
             recent = {r: s for r, s in gone.items() if old.get(r, 0) < DAY and r not in seen}
-            reason = unusual(recent, live, received, now) if recent else None
+            if any(r.startswith("snapshots/") for r in live):
+                broke_off(st, received, recent, seen, now)
             slowly = worn_away(st, h, live, received, elapsed)
+            most = max(v[1] for v in st["most"].values())
+            reason = unusual(recent, live, most, received, now) if recent else None
             if not st.get("unusual") and (reason or slowly):
                 st["unusual"] = {"at": now, "reason": reason or slowly}
                 log("warning", "unusual removal by a buddy; nothing more is dropped until "
@@ -724,6 +738,26 @@ def review(h, p, now=None):
             st["lastReceived"] = max(past)
         st["other"] = other
         return dict(st)
+
+
+def broke_off(st, received, recent, seen, now):
+    """Take what a break explains out of `recent`, and off what worn_away() compares with.
+    Once for each break: what was explained on the same day counts again."""
+    day = {r: int(t // DAY) for r, t in received.items() if t <= now + 60}
+    snapshots = [r for r in recent if r in day]
+    if not snapshots:
+        return
+    last = max(day.values())
+    before = st.get("break") or {}
+    before = before.get("days", []) if before.get("last") == last else []
+    gone = sorted({day[r] for r in snapshots} | set(before))
+    if after_a_break(day.values(), gone):
+        st["break"] = {"last": last, "days": gone}
+        for v in (st.get("most") or {}).values():
+            v[0], v[1] = max(v[0] - len(gone) + len(before), 0), max(v[1] - len(snapshots), 0)
+        for r in snapshots:
+            seen.add(r)
+            del recent[r]
 
 
 def worn_away(st, h, live, received, elapsed):
