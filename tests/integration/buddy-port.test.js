@@ -34,7 +34,7 @@ test('two buddies share one port and see only their own section', { skip }, () =
     for (const [m, u] of [['GET', theirs + 'config'], ['DELETE', theirs + 'config'], ['GET', theirs + 'keys/'],
         ['GET', theirs.replace('/repo/', '/info/') + 'config'], ['GET', a.repo.url.replace('/anna/repo/', '/pair/config')],
         ['GET', a.repo.url.replace('/anna/repo/', '/')], ['POST', a.repo.url.replace('/anna/repo/', '/new/') + '?create=true']])
-        assert.equal(await request(s, a.repo, m, u), 401, m + ' ' + u);
+        assert.match(String(await request(s, a.repo, m, u)), /^40[13]$/, m + ' ' + u);
     assert.equal(await request(s, a.repo, 'GET', a.repo.url + 'config'), 200);
 }));
 
@@ -142,4 +142,13 @@ tune(REQUEST_SECONDS=2)
 print(json.dumps(seconds(m["ask"], "GET", "127.0.0.1", peer(drip), "/pair/config", "pair", "x", pin=m["cert_digest"](host["tlsCert"]))))`));
     assert.match(said, /does not answer on port \d+. \(no answer within 2 seconds\)/);
     assert.ok(took >= 2 && took < 5, 'waited ' + took);
+}));
+
+test('an earlier version had two more units, and an update takes them away', { skip }, () => hosts(async (k, s) => {
+    const { repo } = pair(k, s);
+    addRepo(s, repo);
+    for (const u of ['socket', 'service']) fs.writeFileSync(k.at('units/hangar-buddy-door.' + u), '[Unit]\n');
+    k.buddy(['apply']);
+    assert.ok(!k.units().some((u) => u.includes('door')), k.units().join(' '));
+    assert.equal(s.buddy(['peer', repo.id]).reachable, true);
 }));

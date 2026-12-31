@@ -119,5 +119,5 @@ test('whatever may use sockets sees an empty /run, not the sockets of other daem
     const helper = fs.readFileSync(path.join(__dirname, '..', '..', 'libexec', 'hangar-buddy'), 'utf8');
     const units = helper.split('RestrictAddressFamilies=AF_UNIX').slice(1);
     assert.equal(units.length, 1);
-    assert.match(units[0], /^\nTemporaryFileSystem=\/run:ro /);
+    assert.match(units[0], /^\nTemporaryFileSystem=\/run:ro\n/);
 });

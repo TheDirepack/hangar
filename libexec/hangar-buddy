@@ -4,17 +4,15 @@
 # The sending side needs almost nothing: a paired buddy is an ordinary REST
 # repository, and hangar-run backs up to it. This file is the other side.
 #
-# It is not a server. ONE process of restic's own rest-server serves all buddies, on
-# one port, with a password for each that leads to a section of its own. There is one
+# ONE process of restic's own rest-server serves all buddies, on one port, with a password for each that leads to a section of its own. There is one
 # folder and one amount of space for all of them. This helper runs as root, writes the
 # units, and looks after what is stored:
 #
-#   hangar-buddy-door      the port, on the chosen addresses only. Hands every connection
-#                          on without looking at it, and counts them for each address.
-#   hangar-buddy-server    rest-server, on a socket in the file system.
+#   hangar-buddy-server    the port, on the chosen addresses only. The door (see there)
+#                          decides about every request, and rest-server behind it does
+#                          the work.
 #   hangar-buddy-arrived   puts new files aside as soon as a snapshot has arrived.
-#   hangar-buddy-watch     checks sizes, ages and warnings every ten minutes, and every
-#                          minute whether the disk is filling up quickly.
+#   hangar-buddy-watch     checks sizes, ages and warnings every ten minutes.
 #   hangar-buddy-code      takes the password of a pairing code away after ten minutes.
 #
 # A buddy may delete in their own section, because only they have the key and so only
@@ -37,7 +35,6 @@
 #
 # Exit: 0 done, 1 refused or failed with the reason on stderr.
 
-import asyncio
 import base64
 import contextlib
 import ctypes
@@ -63,6 +60,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 CONF_DIR = os.environ.get("HANGAR_CONF_DIR", "/etc/hangar")
@@ -77,7 +75,7 @@ BUDDY_DIR = os.path.join(CONF_DIR, "buddy")
 REPO_DIR = os.path.join(CONF_DIR, "repos")
 JOB_DIR = os.path.join(CONF_DIR, "jobs")
 ACCOUNT = "hangar-buddy"
-DOOR, SERVER, ARRIVED = "hangar-buddy-door", "hangar-buddy-server", "hangar-buddy-arrived"
+SERVER, ARRIVED = "hangar-buddy-server", "hangar-buddy-arrived"
 WATCH, CODE = "hangar-buddy-watch", "hangar-buddy-code"
 MARKER = ".hangar-buddy"
 
@@ -97,18 +95,17 @@ CODE_SECONDS = 600
 ANSWER_SECONDS = 30           # for the server to answer once it is asked
 STARTING_SECONDS = 300        # and while it looks through a large place first
 REQUEST_SECONDS = 30          # for one request to another machine, all of it
-LOCK_FRESH = 35 * 60          # restic renews its lock every five minutes
 REVIEW_EVERY = 6 * 3600
-WATCH_EVERY = 595
 MAX_MESSAGE = 4096
 NEARLY_FULL = 0.85
 FILE_COST = 1024              # what a file takes besides its content, about
-MAX_NOTE = 64 << 10           # a lock of restic has a few hundred bytes
-MAX_NOTES = 1 << 20           # and all of them together never come near this,
-MOST_NOTES = 2000             # nor near this number
-NOTE_ROOM = 64 << 10          # so that a lock fits when the space is used up: a restore needs one
-RECOUNT_EVERY = 600           # the server starts again for a new limit no more often than this
-ONE_ADDRESS, ALL_ADDRESSES = 64, 1024       # connections. restic uses five or so
+MAX_LOCK, MOST_LOCKS = 16 << 10, 500        # a lock of restic has a few hundred bytes
+MOST_MESSAGES = 8
+MAX_HEAD = 16 << 10           # the first line and the headers of a request
+STRANGERS, ONE_ADDRESS = 128, 16            # connections before the password, and of one address
+ONE_BUDDY = 32                # and after it. restic uses five or so
+STRANGER_SECONDS = 30
+SOCKET_BUFFER = 256 << 10     # what waits in the kernel counts as memory of the server
 SILENT = 900
 
 IS_ROOT = os.geteuid() == 0
@@ -137,19 +134,10 @@ def may_drop(age, hold_days, alarm):
     return not alarm and age >= hold_days * DAY
 
 
-def room_for_new(space, used, spare):
-    """How many bytes may still be added: never more than the space leaves once everything
-    in it is taken off, what is only held as well, nor more than the disk can spare."""
-    return max(min(space - used, spare), 0)
-
-
-def must_count_again(excess, space, full, working):
-    """Whether the server has to start again with a new limit. `excess` is how much more
-    it would still take than it should. That waits for the end of someone's work, but
-    not once the space or the disk is used up."""
-    if full and excess > SMALLEST:
-        return True
-    return not working and abs(excess) > max(space // 100, SMALLEST)
+def may_store(size, room, files, spare):
+    """Whether a file may be stored now: it fits in what the space and the limit of this
+    buddy leave, in what the disk can spare, and in the number of files."""
+    return files > 0 and size <= room and size <= spare
 
 
 def looks_wrong(removed, left, old_removed, old_left, key_removed, lost, kept):
@@ -604,44 +592,10 @@ def cost(info):
     return max(info.st_size, info.st_blocks * 512) + FILE_COST
 
 
-def more_files_than(limit, fd):
-    """Whether there are more files below than that. Stops there, and keeps no names."""
-    count, todo = 0, [os.dup(fd)]
-    try:
-        while todo:
-            here = todo.pop()
-            try:
-                with os.scandir(here) as entries:
-                    for e in entries:
-                        count += 1
-                        if count > limit:
-                            return True
-                        if e.is_dir(follow_symlinks=False):
-                            todo.append(os.open(e.name, DIR_FLAGS, dir_fd=here))
-            finally:
-                os.close(here)
-    finally:
-        for left in todo:
-            os.close(left)
-    return False
-
-
-def weigh(fd, alone=False):
-    """What all files below take, without keeping a name. With `alone`, only those that
-    have no second name."""
-    total = 0
-    for _path, _dirs, files, dirfd in os.fwalk(".", dir_fd=fd):
-        for name in files:
-            with contextlib.suppress(FileNotFoundError):
-                info = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
-                if not alone or info.st_nlink == 1:
-                    total += cost(info)
-    return total
-
-
 def most_files(h):
-    """For each buddy. restic packs 16 MB into a file, so this is far more than it needs."""
-    return h.get("maxFiles") or min(max(250_000, h["spaceBytes"] // (8 << 20)), 2_000_000)
+    """For each buddy, with what is held. restic packs 16 MB into a file, so this is more
+    than it needs. rest-server makes a list of them in memory."""
+    return h.get("maxFiles") or min(max(50_000, h["spaceBytes"] // (8 << 20)), 2_000_000)
 
 
 def link_missing(src, dst, gid, names):
@@ -717,17 +671,14 @@ def review(h, p, now=None):
     """
     now = time.time() if now is None else now
     with state(p["id"]) as st, home(h) as fd:
+        # What the door has let in since then is not in the numbers below for certain.
+        began = time.monotonic()
         messages(p, fd, st)
-        noted = notes(p, fd, st, now)
-        with folder("serve", p["id"], start=fd) as section, folder("held", p["id"], start=fd) as aside:
-            st["crowded"] = more_files_than(most_files(h), section) or more_files_than(most_files(h), aside)
-            if st["crowded"]:
-                # Keeping all their names in memory is what someone who did this wants. The
-                # space they take still counts, or the others would get it a second time.
-                st.update(live=weigh(section), held=weigh(aside, True), other=0)
-                return dict(st)
         put_aside(p, fd)
         live, held, received, other = {}, {}, {}, 0
+        for place in ("repo/locks", "info/keys"):
+            with folder("serve", p["id"], place, start=fd) as box:
+                other += clear(box, now)
         with folder("serve", p["id"], "repo", start=fd) as repo, folder("held", p["id"], start=fd) as aside:
             for bucket in BUCKETS:
                 with folder(bucket, start=repo) as src, folder(bucket, start=aside) as dst:
@@ -737,7 +688,7 @@ def review(h, p, now=None):
                     held.update({bucket + "/" + n: cost(s) for n, s in there.items()})
                     if bucket == "snapshots":
                         received = {"snapshots/" + n: s.st_mtime for n, s in there.items()}
-                    other += drop_leftovers(src, now)
+                    other += clear(src, now, ".rest-server-temp")
 
             old = st.get("gone") or {}
             elapsed = int(now - st.get("reviewed", now))
@@ -762,13 +713,14 @@ def review(h, p, now=None):
             st["seen"] = sorted(seen & set(gone))
 
         waiting = [age for r, age in ages.items() if r.startswith("snapshots/")]
-        st.update(reviewed=now, gone=ages, live=sum(live.values()), held=sum(gone.values()),
+        st.update(reviewed=now, began=began, files=len(live) + len(gone),
+                  gone=ages, live=sum(live.values()), held=sum(gone.values()),
                   heldFiles=len(gone), snapshots=sum(1 for r in live if r.startswith("snapshots/")),
                   goneSnapshots=len(waiting),
                   goneFor=now + h["holdDays"] * DAY - max(waiting) if waiting and not alarm else None)
         if received:
             st["lastReceived"] = min(max(received.values()), now)
-        st["other"] = other + noted
+        st["other"] = other
         return dict(st)
 
 
@@ -781,7 +733,7 @@ def worn_away(st, h, live, received, elapsed):
            sum(size for r, size in live.items() if r.startswith("data/"))]
     most = {d: v for d, v in (st.get("most") or {}).items() if int(d) >= today - h["holdDays"]}
     most[str(today)] = [max(pair) for pair in zip(most.get(str(today), now), now)]
-    st["most"] = most
+    st["most"], st["now"] = most, now
     days, snapshots, data = (max(v[i] for v in most.values()) for i in range(3))
     return [None, "in the last %d days, %d older days with a snapshot became %d" % (h["holdDays"], days, old),
             "in the last %d days, %d snapshots became %d" % (h["holdDays"], snapshots, now[1]),
@@ -789,25 +741,17 @@ def worn_away(st, h, live, received, elapsed):
                 wears_away(days, old, snapshots, now[1], data, now[2])]
 
 
-def notes(p, fd, st, now):
-    """What lies in the two folders that stay open for someone over their limit: locks, and
-    messages for us. Returns what it takes, and clears up what cannot be one of them.
-
-    Someone who stores data there is shut out until a person lets them in again. No
-    restic does that, and it would take the space of the others.
-    """
-    total, junk, count = 0, 0, 0
-    for place, largest in (("repo/locks", MAX_NOTE), ("info/keys", MAX_MESSAGE)):
-        with folder("serve", p["id"], place, start=fd) as box, os.scandir(box) as entries:
-            for e in entries:
+def clear(fd, now, word=""):
+    """Remove what is older than a day, of the files with this in their name: locks and
+    messages, and uploads that broke off. Returns what the others take."""
+    total = 0
+    with os.scandir(fd) as entries:
+        for e in entries:
+            if word in e.name:
                 with contextlib.suppress(FileNotFoundError, IsADirectoryError):
                     info = e.stat(follow_symlinks=False)
-                    junk, count = junk + info.st_size, count + 1
-                    if not st.get("barred") and (junk > MAX_NOTES or count > MOST_NOTES):
-                        st["barred"] = now
-                        log("warning", "a buddy stored data where only small notes belong, and is shut out", partner=p["id"])
-                    if st.get("barred") or info.st_size > largest or info.st_mtime < now - DAY:
-                        os.unlink(e.name, dir_fd=box)
+                    if info.st_mtime < now - DAY:
+                        os.unlink(e.name, dir_fd=fd)
                     else:
                         total += cost(info)
     return total
@@ -819,21 +763,6 @@ def has_notes(p, fd):
             if next(entries, None):
                 return True
     return False
-
-
-def drop_leftovers(fd, now):
-    """Uploads that broke off. rest-server before 0.15 leaves them behind. Returns what
-    those take that may still be under way."""
-    total = 0
-    for name in os.listdir(fd):
-        if ".rest-server-temp" in name:
-            with contextlib.suppress(OSError):
-                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                if info.st_mtime < now - DAY:
-                    os.unlink(name, dir_fd=fd)
-                else:
-                    total += cost(info)
-    return total
 
 
 def messages(p, fd, st):
@@ -902,54 +831,8 @@ def disk_spare(h):
     return max(free - reserve, 0)
 
 
-def size_limit(h):
-    """The number for rest-server --max-size.
-
-    It compares that with the length of everything below its folder. So this is what lies
-    there now, whoever put it there and whatever it is, and what may still be added. The
-    second part comes from what everything takes on the disk, with what is only held. A
-    server that starts again gives nobody more than there was before.
-    """
-    there = 0
-    for _path, _dirs, files, dirfd in os.fwalk(os.path.join(home_of(h), "serve")):
-        there += os.fstat(dirfd).st_size
-        for name in files:
-            with contextlib.suppress(OSError):
-                there += os.stat(name, dir_fd=dirfd, follow_symlinks=False).st_size
-    # Never 0, which would mean no limit at all.
-    return there + max(room_for_new(h["spaceBytes"], used_by_all(), disk_spare(h)), NOTE_ROOM)
-
-
 def over_limit(p, st):
     return bool(p.get("limitBytes")) and used(st) > p["limitBytes"]
-
-
-def may_change(h, p, st):
-    """Whether this buddy may store and remove now. Reading is always possible.
-
-    The limit of the server stops new files first, and removing goes on. Only when half of
-    the reserve of the disk is gone as well does everything stop: whoever fills the rest
-    of it takes it from this machine, not from the buddies.
-    """
-    free, reserve = disk_room(h)
-    return not over_limit(p, st) and not st.get("crowded") and free > reserve // 2
-
-
-def allow_changes(h, pid, allowed):
-    """Whether the server can store and remove in this section. Reading always works, and
-    so do the locks that a restore needs.
-
-    rest-server knows one size for everybody and no user who may only read, so this
-    is done with the owner of the folders. It works at once, also for a running server.
-    """
-    uid, gid = account() or (0, 0)
-    owner, mode = uid if allowed or not IS_ROOT else 0, 0o755 if allowed else 0o555
-    with home(h) as fd, folder("serve", pid, "repo", start=fd) as repo:
-        for bucket in BUCKETS:
-            with folder(bucket, start=repo) as b:
-                info = os.fstat(b)
-                if (info.st_uid, stat.S_IMODE(info.st_mode)) != (owner, mode):
-                    set_owner(b, owner, gid, mode)
 
 
 def look_through(h, partners, now=None):
@@ -957,7 +840,7 @@ def look_through(h, partners, now=None):
     good, trouble = [], []
     for p in partners:
         try:
-            allow_changes(h, p["id"], may_change(h, p, review(h, p, now)))
+            review(h, p, now)
             good.append(p)
         except (Problem, OSError) as e:
             trouble.append((p["id"], str(e)))
@@ -970,7 +853,6 @@ def look_through(h, partners, now=None):
 
 def put_back(h, p):
     """Undo every removal of the hold period."""
-    allow_changes(h, p["id"], True)
     with state(p["id"]) as st, home(h) as fd:
         gid, count = (account() or (0, 0))[1], 0
         with folder("serve", p["id"], "repo", start=fd) as repo, folder("held", p["id"], start=fd) as held:
@@ -1032,19 +914,11 @@ def starting(unit):
     return systemctl("is-active", unit).stdout.strip() == "activating"
 
 
-SERVER_FILES = ("htpasswd", "cert.pem", "key.pem", "server.json")
+SERVER_FILES = ("htpasswd", "cert.pem", "key.pem", "room.json", "blocked.json")
 
 
 def server_dir():
     return os.path.join(RUNTIME_ROOT, SERVER)
-
-
-def door_dir():
-    return os.path.join(RUNTIME_ROOT, DOOR)
-
-
-def back_socket():
-    return os.path.join(door_dir(), "server.sock")
 
 
 SANDBOX = """\
@@ -1082,16 +956,17 @@ def escaped(path):
 
 def render(h, partners):
     """All units, by name. What listens on the network is the first, and only that."""
-    values = {"account": ACCOUNT, "door": DOOR, "server": SERVER, "helper": HELPER,
-              # Enough for as many files as a buddy may have, and an end to it.
-              "memory": 512 + most_files(h) * 1024 // (1 << 20),
-              "sock": back_socket(), "doordir": door_dir(), "root": RUNTIME_ROOT,
+    reviews = 512 + most_files(h) * 1024 // (1 << 20)
+    values = {"account": ACCOUNT, "server": SERVER, "helper": HELPER, "root": RUNTIME_ROOT,
+              "run": RUN_DIR, "reviews": reviews,
+              # For each buddy one list of all files, and what waits in the connections.
+              "memory": reviews + 256 + len(partners) * (64 + most_files(h) * 512 // (1 << 20)),
               "serve": escaped(os.path.join(home_of(h), "serve")),
               "listen": "".join("ListenStream=%s:%d\n" % (host(a), h["port"]) for a in h["addresses"]),
               "paths": "".join("PathChanged=%s\n" % os.path.join(home_of(h), "serve", p["id"], "repo/snapshots")
                                .replace("%", "%%") for p in partners)}
     units = {
-        DOOR + ".socket": """\
+        SERVER + ".socket": """\
 [Unit]
 Description=Buddy Backup: the one port for all buddies
 
@@ -1100,39 +975,8 @@ Description=Buddy Backup: the one port for all buddies
 FreeBind=yes
 # Whoever connects and says nothing takes nobody's place.
 DeferAcceptSec=15
-
-[Install]
-WantedBy=sockets.target
-""", DOOR + ".service": """\
-[Unit]
-Description=Buddy Backup: hands connections to the server
-Requires=%(server)s.socket
-After=%(server)s.socket
-
-[Service]
-User=%(account)s
-Group=%(account)s
-ExecStart=%(helper)s door
-# It gets its connections from its socket unit and cannot open one to anywhere. Its
-# /run is empty but for the server: many daemons listen there, and some, NetBird for
-# one, take orders from anyone who can reach their socket.
-PrivateNetwork=yes
-RestrictAddressFamilies=AF_UNIX
-TemporaryFileSystem=/run:ro /var /tmp:ro
-BindPaths=%(doordir)s
-MemoryMax=256M
-LimitNOFILE=16384
-""" + SANDBOX.replace("%", "%%"), SERVER + ".socket": """\
-[Unit]
-Description=Buddy Backup: the server, behind the door
-
-[Socket]
-ListenStream=%(sock)s
-SocketUser=root
-SocketGroup=%(account)s
-SocketMode=0660
-DirectoryMode=0755
-RemoveOnStop=yes
+# After a start of the machine they are not there, and the service needs them to start.
+ExecStartPre=%(helper)s folders
 
 [Install]
 WantedBy=sockets.target
@@ -1150,11 +994,17 @@ ExecStartPre=+%(helper)s prepare
 ExecStart=%(helper)s serve
 ExecStopPost=+%(helper)s stopped
 BindPaths=%(serve)s:%(root)s/%(server)s/serve
-ReadWritePaths=%(root)s/%(server)s/serve
 # A large place on a slow disk takes a while to look through.
 TimeoutStartSec=30min
 PrivateNetwork=yes
-RestrictAddressFamilies=none
+RestrictAddressFamilies=AF_UNIX
+TemporaryFileSystem=/run:ro
+# It gets its connections from its socket unit and cannot open one to anywhere. Its /run
+# has these two and nothing else: many daemons listen there, and some, NetBird for one,
+# take orders from anyone who can reach their socket. Both belong to root, and what is
+# in the first is only for the steps that run as root.
+BindPaths=%(run)s %(root)s/%(server)s
+InaccessiblePaths=-/var
 LimitNOFILE=4096
 MemoryMax=%(memory)dM
 """ + SANDBOX.replace("%", "%%"), ARRIVED + ".service": """\
@@ -1169,7 +1019,7 @@ ExecStartPre=/bin/sleep 2
 ExecStart=%(helper)s arrived
 Nice=10
 IOSchedulingClass=idle
-MemoryMax=%(memory)dM
+MemoryMax=%(reviews)dM
 """, WATCH + ".service": """\
 [Unit]
 Description=Buddy Backup: look after the copies
@@ -1179,17 +1029,14 @@ Type=oneshot
 ExecStart=%(helper)s watch
 Nice=10
 IOSchedulingClass=idle
-MemoryMax=%(memory)dM
-# It runs every minute, and says nothing when there is nothing.
-LogLevelMax=notice
+MemoryMax=%(reviews)dM
 """, WATCH + ".timer": """\
 [Unit]
 Description=Buddy Backup: look after the copies
 
 [Timer]
 OnBootSec=3min
-OnUnitActiveSec=1min
-AccuracySec=10s
+OnUnitActiveSec=10min
 
 [Install]
 WantedBy=timers.target
@@ -1221,7 +1068,9 @@ WantedBy=paths.target
     return {name: HEADER + text % values for name, text in units.items()}
 
 
-ALL_UNITS = [DOOR + ".socket", DOOR + ".service", SERVER + ".socket", SERVER + ".service", ARRIVED + ".path",
+# Of an earlier version, with a unit of its own for the port.
+OLD_UNITS = ["hangar-buddy-door.socket", "hangar-buddy-door.service"]
+ALL_UNITS = [SERVER + ".socket", SERVER + ".service", ARRIVED + ".path",
              ARRIVED + ".service", CODE + ".timer", CODE + ".service", WATCH + ".timer", WATCH + ".service"]
 
 
@@ -1243,7 +1092,7 @@ def write_units(units):
 
 def close_door():
     """Stop listening, from the outside in."""
-    systemctl("stop", *ALL_UNITS[:6])
+    systemctl("stop", *ALL_UNITS[:4])
 
 
 def remove_units():
@@ -1256,7 +1105,6 @@ def remove_units():
         remove(os.path.join(UNIT_DIR, name))
     systemctl("daemon-reload")
     systemctl("reset-failed", *ALL_UNITS)
-    shutil.rmtree(door_dir(), ignore_errors=True)
     stopped()
     for path in (os.path.join(server_dir(), "serve"), server_dir()):
         with contextlib.suppress(OSError):
@@ -1312,8 +1160,10 @@ def apply():
                 own_section(h, p["id"], ids)
                 with state(p["id"]) as st:
                     st["owner"] = ids[0]
-        os.makedirs(door_dir(), exist_ok=True)
-        os.chmod(door_dir(), 0o755)
+        if any(os.path.exists(os.path.join(UNIT_DIR, n)) for n in OLD_UNITS):
+            systemctl("disable", "--now", *OLD_UNITS)
+            for name in OLD_UNITS:
+                remove(os.path.join(UNIT_DIR, name))
         changed = write_units(units)
         if ARRIVED + ".path" not in units and os.path.exists(os.path.join(UNIT_DIR, ARRIVED + ".path")):
             systemctl("disable", "--now", ARRIVED + ".path")
@@ -1322,14 +1172,14 @@ def apply():
             systemctl("daemon-reload")
             # The service with its socket: it still holds the old one, and the port with it.
             pairs = {n.rsplit(".", 1)[0] for n in changed}
-            systemctl("stop", *[n for n in ALL_UNITS[:5] if n.rsplit(".", 1)[0] in pairs])
+            systemctl("stop", *[n for n in ALL_UNITS[:3] if n.rsplit(".", 1)[0] in pairs])
             systemctl("enable", *[n for n in changed if n.endswith((".socket", ".path"))], WATCH + ".timer")
         # The path first: nothing is accepted that is not watched.
-        for name in ([ARRIVED + ".path"] if wanted else []) + [SERVER + ".socket", DOOR + ".socket"]:
+        for name in ([ARRIVED + ".path"] if wanted else []) + [SERVER + ".socket"]:
             if not active(name):
                 systemctl("reset-failed", name, name.rsplit(".", 1)[0] + ".service")
                 systemctl("start", name, problem="This machine cannot listen on port %d of %s. Is it in use?"
-                          % (h["port"], ", ".join(h["addresses"])) if name == DOOR + ".socket" else "Systemd refused")
+                          % (h["port"], ", ".join(h["addresses"])) if name == SERVER + ".socket" else "Systemd refused")
         refresh_passwords(wanted)
         return trouble
     except (Problem, OSError) as e:
@@ -1514,9 +1364,15 @@ def make_server_dir():
     """What the server reads, in a folder of root. In one of its own the server could swap
     a name while root writes there. So it is no RuntimeDirectory=, which systemd gives
     to the account."""
-    os.makedirs(os.path.join(server_dir(), "serve"), mode=0o755, exist_ok=True)
+    folders()
     with folder(server_dir()) as fd:
         set_owner(fd, 0, account()[1], 0o750)
+
+
+def folders():
+    """ExecStartPre of the socket: what the service has in its /run."""
+    os.makedirs(RUN_DIR, mode=0o700, exist_ok=True)
+    os.makedirs(os.path.join(server_dir(), "serve"), mode=0o755, exist_ok=True)
 
 
 def stopped():
@@ -1528,7 +1384,7 @@ def stopped():
 
 def passwords(partners):
     lines = ["%s:%s" % (p["id"], p["passwordHash"]) for p in partners
-             if not p["paused"] and not read_state(p["id"]).get("barred")]
+             if not p["paused"]]
     code = open_invite()
     if code:
         lines.append("pair:" + password_hash(code["secret"]))
@@ -1552,8 +1408,7 @@ def refresh_passwords(partners, blocked=None):
         if not os.path.exists(path):
             return
         if blocked is not None and sorted(blocked) != sorted(read_blocked()):
-            running = read_json(os.path.join(server_dir(), "server.json"))
-            give("server.json", json.dumps(dict(running, blocked=sorted(blocked))))
+            give("blocked.json", json.dumps({"blocked": sorted(blocked)}))
         out = set(read_blocked())
         text = passwords([p for p in partners if p["id"] not in out])
         with open(path, encoding="ascii") as fh:
@@ -1567,9 +1422,20 @@ def refresh_passwords(partners, blocked=None):
 
 def read_blocked():
     try:
-        return read_json(os.path.join(server_dir(), "server.json")).get("blocked", [])
+        return read_json(os.path.join(server_dir(), "blocked.json")).get("blocked", [])
     except (OSError, ValueError):
         return []
+
+
+def give_room(h):
+    """Tell the door what each buddy may still store. `began` is when the look at them began:
+    the door adds what it has let in since then."""
+    files, buddies = most_files(h), {}
+    for p in good_partners()[0]:
+        st = read_state(p["id"])
+        room = p["limitBytes"] - used(st) if p.get("limitBytes") else 1 << 60
+        buddies[p["id"]] = {"began": st.get("began", 0), "room": room, "files": files - st.get("files", 0)}
+    give("room.json", json.dumps({"room": h["spaceBytes"] - used_by_all(), "reserve": disk_room(h)[1], "buddies": buddies}))
 
 
 def prepare():
@@ -1586,7 +1452,8 @@ def prepare():
     give("cert.pem", h["tlsCert"])
     give("key.pem", h["tlsKey"])
     out = [pid for pid, _ in trouble + more]
-    give("server.json", json.dumps({"limit": size_limit(h), "blocked": out, "at": time.time()}))
+    give("blocked.json", json.dumps({"blocked": out}))
+    give_room(h)
     with password_file():
         # Read again: looking through everything took a while, and someone may be paused now.
         names = {p["id"] for p in good}
@@ -1604,137 +1471,466 @@ def find_server():
 
 
 def serve():
-    """ExecStart, as the account of the server: become rest-server."""
+    """ExecStart, as the account of the server: rest-server, and the door in front of it."""
     server = find_server()
     if not server:
         raise Problem("restic's rest-server is not installed.")
-    if not os.environ.get("LISTEN_FDS"):
-        # Without its socket rest-server would try to open a port of its own.
-        raise Problem("This has to be started by its socket unit.")
-    at = lambda name: os.path.join(server_dir(), name)      # noqa: E731
-    os.execv(server, [server, "--path", at("serve"), "--private-repos", "--htpasswd-file", at("htpasswd"),
-                      "--tls", "--tls-cert", at("cert.pem"), "--tls-key", at("key.pem"),
-                      "--max-size", str(read_json(at("server.json"))["limit"])])
-
-
-def door():
-    """ExecStart of the door: hand every connection to the server, and count them.
-
-    It never looks at what goes through. One address can only have so many connections,
-    so nobody can take the places of the others, and one on which nothing moves for a
-    quarter of an hour is closed. A restic that comes back opens a new one.
-    """
     if os.environ.get("LISTEN_PID") != str(os.getpid()):
         raise Problem("This has to be started by its socket unit.")
     listeners = [socket.socket(fileno=3 + i) for i in range(int(os.environ.get("LISTEN_FDS") or 0))]
-    asyncio.run(keep_door(listeners))
-
-
-async def keep_door(listeners):
-    loop, inside = asyncio.get_running_loop(), {}       # address: {task: [when something moved]}
-
-    async def pump(src, dst, moved):
-        while True:
-            data = await loop.sock_recv(src, 1 << 16)
-            if not data:
-                with contextlib.suppress(OSError):
-                    dst.shutdown(socket.SHUT_WR)
-                return
-            moved[0] = loop.time()
-            await loop.sock_sendall(dst, data)
-            moved[0] = loop.time()
-
-    async def connect(conn, address, moved):
+    # A name in the network of this unit, where nobody else is. rest-server still asks for
+    # the password.
+    inside = "\0hangar-buddy-%d" % os.getpid()
+    back = socket.socket(socket.AF_UNIX)
+    back.bind(inside)
+    back.listen(256)
+    at = lambda name: os.path.join(server_dir(), name)      # noqa: E731
+    parent, child = os.getpid(), os.fork()
+    if child == 0:
         try:
-            with conn, socket.socket(socket.AF_UNIX) as back:
-                back.setblocking(False)
-                while True:
-                    try:
-                        back.connect(back_socket())
-                        break
-                    except BlockingIOError:         # many at once; such a socket has no other way to wait
-                        await asyncio.sleep(0.05)
-                ways = [asyncio.ensure_future(pump(*way, moved)) for way in ((conn, back), (back, conn))]
-                try:
-                    await asyncio.gather(*ways)
-                finally:
-                    for way in ways:
-                        way.cancel()
-                    await asyncio.gather(*ways, return_exceptions=True)
-        except OSError:
-            pass            # either side went away
+            ctypes.CDLL(None).prctl(1, signal.SIGTERM, 0, 0, 0)     # PR_SET_PDEATHSIG
+            if os.getppid() != parent:
+                os._exit(1)
+            for listener in listeners:
+                os.set_inheritable(listener.fileno(), False)
+            os.dup2(back.fileno(), 3)
+            os.environ.update(LISTEN_PID=str(os.getpid()), LISTEN_FDS="1")
+            os.environ.pop("LISTEN_FDNAMES", None)
+            os.execv(server, [server, "--path", at("serve"), "--private-repos", "--htpasswd-file", at("htpasswd")])
         finally:
-            inside[address].pop(asyncio.current_task(), None)
-            if not inside[address]:
-                del inside[address]
+            os._exit(1)
+    back.close()
+    signal.signal(signal.SIGHUP, lambda *_: os.kill(child, signal.SIGHUP))
+    keep_door(listeners, inside, child)
 
-    async def listen(listener):
-        listener.setblocking(False)
+
+# ---- the door --------------------------------------------------------------------------
+#
+# Every request is decided here: who it is from, whether it is one that restic makes, and
+# whether there is room for what it brings. rest-server could only compare one number for
+# everybody with a count of its own, that nobody can correct, and it does not tell a lock
+# from data or one buddy from another.
+#
+# It runs without rights, like rest-server, and has the same view of the machine.
+
+HASH_PATH = r"([0-9a-f]{64})"
+REPO_PATH_RE = re.compile(r"/([a-z0-9-]+)/repo/(?:(config)|(data|index|keys|locks|snapshots)/%s?|\?create=true)" % HASH_PATH)
+INFO_PATH_RE = re.compile(r"/(?:([a-z0-9-]+)/info|(pair))/(?:(config)|keys/%s)" % HASH_PATH)
+
+
+class PassOn(http.server.BaseHTTPRequestHandler):
+    """Hands the requests of one connection on to one other server, and the answers back.
+
+    A subclass says which server with connect(), and what it does not hand on with
+    refusal() and bad_answer(): None, or a status and a reason.
+    """
+    protocol_version = "HTTP/1.1"
+    timeout = SILENT
+    out = None
+
+    def refusal(self, _length):
+        return None
+
+    def bad_answer(self, _res):
+        return None
+
+    def over(self, _status):
+        """The request has ended, with this status of the other server, or None."""
+
+    def log_message(self, *_args):
+        pass
+
+    def version_string(self):
+        return "Hangar"
+
+    def handle_expect_100(self):
+        return True             # the body is read in any case
+
+    def setup(self):
+        super().setup()
+        self.rfile = Bounded(self.rfile)
+
+    def handle_one_request(self):
+        self.rfile.left = MAX_HEAD
+        super().handle_one_request()
+
+    def connection_out(self):
+        """The one of this connection, unless the other side has closed it."""
+        if self.out and self.out.sock:
+            closed = select.poll()
+            closed.register(self.out.sock, select.POLLIN)
+            if closed.poll(0):
+                self.out.close()
+        if not self.out or not self.out.sock:
+            self.out = self.connect()
+        return self.out
+
+    def answer(self, status, text):
+        body = (text + "\n").encode()
+        self.close_connection = True
+        self.send_response(status)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def body(self, left):
+        while left:
+            data = self.rfile.read(min(left, BLOCK))
+            if not data:
+                raise OSError("the other side went away")
+            left -= len(data)
+            yield data
+
+    def pieces(self):
+        """The same for a body whose length is not said before."""
+        while True:
+            self.rfile.left = 20
+            size = self.rfile.readline()
+            if not re.fullmatch(rb"[0-9A-Fa-f]{1,15}\r\n", size):
+                raise OSError("the other side went away")
+            yield from self.body(int(size, 16))
+            if self.rfile.read(2) != b"\r\n":
+                raise OSError("the other side went away")
+            if int(size, 16) == 0:
+                return
+
+    def pass_on(self):
+        length, coding = self.headers.get_all("Content-Length", []), self.headers.get_all("Transfer-Encoding", [])
+        if len(length) + len(coding) > 1 or any(c != "chunked" for c in coding) or \
+                not all(re.fullmatch(r"[0-9]{1,18}", n) for n in length):
+            return self.answer(400, "the length is not clear")
+        size, status = None if coding else int(length[0]) if length else 0, None
+        no = self.refusal(size)
+        if no:
+            return self.answer(*no)
+        begun = False
+        try:
+            out = self.connection_out()
+            out.putrequest(self.command, self.path, skip_accept_encoding=True)
+            for name in ("Authorization", "Accept", "Range", "Content-Type", "User-Agent"):
+                if name in self.headers:
+                    out.putheader(name, self.headers[name])
+            if coding:
+                out.putheader("Transfer-Encoding", "chunked")
+            elif length or self.command == "POST":
+                out.putheader("Content-Length", str(size))
+            out.endheaders()
+            wanted = True
+            for data in self.pieces() if coding else self.body(size):
+                # A server that does not want it says so and closes, without reading all of it.
+                # restic would not look for an answer before it has sent everything.
+                try:
+                    if wanted:
+                        out.send(b"%x\r\n%s\r\n" % (len(data), data) if coding else data)
+                except (ConnectionError, ssl.SSLError):
+                    wanted = False
+            if coding and wanted:
+                out.send(b"0\r\n\r\n")
+            res = out.getresponse()
+            status = res.status
+            no = self.bad_answer(res)
+            if no:
+                out.close()
+                return self.answer(*no)
+            begun = True
+            self.send_response(res.status)
+            if not wanted:
+                self.close_connection = True
+                self.send_header("Connection", "close")
+            size = res.getheader("Content-Length")
+            for name in ("Content-Type", "Content-Range", "Accept-Ranges"):
+                if res.getheader(name):
+                    self.send_header(name, res.getheader(name))
+            has_body = self.command != "HEAD" and res.status not in (204, 304)
+            chunked = has_body and res.length is None
+            if chunked:
+                self.send_header("Transfer-Encoding", "chunked")
+            elif size is not None and re.fullmatch(r"[0-9]{1,18}", size):
+                self.send_header("Content-Length", size)
+            self.end_headers()
+            while has_body:
+                data = res.read1(BLOCK)
+                if not data:
+                    break
+                self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data) if chunked else data)
+            if chunked:
+                self.wfile.write(b"0\r\n\r\n")
+            elif has_body and res.length:
+                raise OSError("the answer broke off")
+            res.read()
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            if self.out:
+                self.out.close()
+            self.close_connection = True
+            if not begun:
+                self.answer(502, "the server does not answer: %s" % e)
+        finally:
+            self.over(status)
+
+    do_GET = do_HEAD = do_POST = do_DELETE = pass_on
+
+    def finish(self):
+        if self.out:
+            self.out.close()
+        with contextlib.suppress(OSError):
+            super().finish()
+
+
+class Bounded:
+    """What a connection reads from, with an end to the lines before the body."""
+
+    def __init__(self, stream):
+        self.stream, self.left = stream, MAX_HEAD
+        self.read, self.close = stream.read, stream.close
+
+    closed = property(lambda self: self.stream.closed)
+
+    def readline(self, most=-1):
+        line = self.stream.readline(self.left + 1)
+        self.left -= len(line)
+        if self.left < 0:
+            raise ConnectionError("too much before the body")
+        return line
+
+
+class Room:
+    """What may still be stored: the numbers of the last look, less what was let in since."""
+
+    def __init__(self):
+        self.lock, self.stamp = threading.Lock(), None
+        self.space, self.reserve, self.buddies = 0, 0, {}
+        self.coming, self.stored = {}, {}       # {request: (buddy, bytes)}, {buddy: {path: (bytes, when)}}
+        self.sums = {}                          # {buddy: bytes in stored}
+
+    def look(self):
+        path = os.path.join(server_dir(), "room.json")
+        info = os.stat(path)
+        if (info.st_ino, info.st_mtime_ns) != self.stamp:
+            new = read_json(path)
+            self.space, self.reserve, self.buddies = new["room"], new["reserve"], new["buddies"]
+            for pid, paths in self.stored.items():
+                began = self.buddies.get(pid, {}).get("began", 0)
+                self.stored[pid] = {p: v for p, v in paths.items() if v[1] >= began}
+                self.sums[pid] = sum(v[0] for v in self.stored[pid].values())
+            self.stamp = info.st_ino, info.st_mtime_ns
+
+    def enter(self, request, pid, length):
+        """Whether this upload may begin. Its place is kept until leave()."""
+        size = (length + 4095) // 4096 * 4096 + FILE_COST
+        with self.lock:
+            self.look()
+            mine = self.buddies.get(pid)
+            if not mine:
+                return False
+            coming = [v for who, v in self.coming.values() if who == pid]
+            under_way = sum(v for _who, v in self.coming.values())
+            disk = os.statvfs(os.path.join(server_dir(), "serve"))
+            if not may_store(size, min(mine["room"] - self.sums.get(pid, 0) - sum(coming),
+                                       self.space - sum(self.sums.values()) - under_way),
+                             mine["files"] - len(self.stored.get(pid, ())) - len(coming),
+                             disk.f_bavail * disk.f_frsize - self.reserve - under_way):
+                return False
+            self.coming[request] = pid, size
+            return True
+
+    def leave(self, request, path, status):
+        """It is stored, unless rest-server said that it is not."""
+        with self.lock:
+            pid, size = self.coming.pop(request)
+            paths = self.stored.setdefault(pid, {})
+            if status in (None, 200) and path not in paths:
+                paths[path] = size, time.monotonic()
+                self.sums[pid] = self.sums.get(pid, 0) + size
+
+
+class Places:
+    """Who is connected. Strangers have few places and little time, and can take none from
+    those who have shown their password."""
+
+    def __init__(self):
+        self.lock, self.strangers, self.buddies = threading.Lock(), {}, {}
+
+    def enter(self, conn, address):
+        """Someone new always gets in. When there is no place, the oldest stranger of the
+        same address goes, or of the address that has the most."""
+        with self.lock:
+            here = [who for who, _since in self.strangers.values()]
+            full = address if here.count(address) >= ONE_ADDRESS else \
+                max(set(here), key=here.count) if len(here) >= STRANGERS else None
+            if full:
+                self.end(next(c for c, v in self.strangers.items() if v[0] == full))
+            self.strangers[conn] = address, time.monotonic()
+
+    def end(self, conn):
+        del self.strangers[conn]
+        with contextlib.suppress(OSError):
+            socket.socket.shutdown(conn, socket.SHUT_RDWR)     # its thread sees the end
+
+    def known(self, conn, pid):
+        """Whether this buddy may have this connection too."""
+        with self.lock:
+            if self.buddies.get(conn) == pid:
+                return True
+            if sum(1 for p in self.buddies.values() if p == pid) >= ONE_BUDDY:
+                return False
+            self.strangers.pop(conn, None)
+            self.buddies[conn] = pid
+            return True
+
+    def leave(self, conn):
+        with self.lock:
+            self.strangers.pop(conn, None)
+            self.buddies.pop(conn, None)
+
+    def sweep(self):
+        with self.lock:
+            for conn in [c for c, v in self.strangers.items() if time.monotonic() - v[1] > STRANGER_SECONDS]:
+                self.end(conn)
+
+
+class Unix(http.client.HTTPConnection):
+    def __init__(self, name):
+        super().__init__("localhost")
+        self.name = name
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(SILENT)
+        self.sock.connect(self.name)
+
+
+def keep_door(listeners, inside, child):
+    room, places, lists = Room(), Places(), {}
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(os.path.join(server_dir(), "cert.pem"), os.path.join(server_dir(), "key.pem"))
+
+    class Door(PassOn):
+        paper = listing = None
+
+        def connect(self):
+            return Unix(inside)
+
+        def who(self):
+            """The one whose password this is, as the list says now."""
+            try:
+                kind, text = self.headers.get("Authorization", "").split(" ")
+                name, password = base64.b64decode(text, validate=True).decode("ascii").split(":", 1)
+                with open(os.path.join(server_dir(), "htpasswd"), encoding="ascii") as fh:
+                    known = dict(line.split(":", 1) for line in fh.read().splitlines() if ":" in line)
+            except (ValueError, OSError):
+                return None
+            return name if kind == "Basic" and secrets.compare_digest(known.get(name, ""), password_hash(password)) else None
+
+        def refusal(self, length):
+            me = self.who()
+            if not me:
+                return 401, "Unauthorized"
+            if not places.known(self.request, me):
+                return 503, "too many connections"
+            no = self.not_allowed(me, length)
+            if no and length and length <= 1 << 30:
+                # restic would not look for an answer before it has sent everything.
+                for _data in self.body(length):
+                    pass
+            return no
+
+        def not_allowed(self, me, length):
+            m, change = REPO_PATH_RE.fullmatch(self.path), self.command in ("POST", "DELETE")
+            if not m:
+                m = INFO_PATH_RE.fullmatch(self.path)
+                if not m:
+                    return 403, "no such place"
+                if (m[1] or m[2]) != me:
+                    return 401, "Unauthorized"
+                if not change:
+                    return None if m[3] else (403, "not for reading")
+                if self.command != "POST" or not m[4]:
+                    return 403, "not to be changed"
+                return self.small(length, MAX_MESSAGE, MOST_MESSAGES)
+            pid, config, kind, name = m.groups()
+            if pid != me or me == "pair":
+                return 401, "Unauthorized"
+            if self.command == "DELETE":
+                return None if name else (403, "not to be removed")
+            if self.command == "POST":
+                if kind == "locks" and name:
+                    return self.small(length, MAX_LOCK, MOST_LOCKS)
+                if not config and not kind:
+                    return None                     # makes folders that are there already
+                if kind and not name or length is None:
+                    return 403, "nothing to store"
+                if not room.enter(self, me, length):
+                    return 507, "Insufficient Storage"
+                self.paper = self.path
+            elif not kind and not config:
+                return 403, "no such place"
+            elif kind and not name:
+                # rest-server has all of a list in memory until it is read.
+                self.listing = lists.setdefault(me, threading.Lock())
+                if not self.listing.acquire(timeout=300):
+                    self.listing = None
+                    return 503, "one list at a time"
+            return None
+
+        def small(self, length, most, number):
+            """Locks and messages. There is always room for them, and never for more."""
+            box = os.path.join(server_dir(), "serve", os.path.dirname(self.path).lstrip("/"))
+            if length is None or length > most or len(os.listdir(box)) >= number:
+                return 403, "no lock and no message"
+
+        def over(self, status):
+            if self.paper:
+                room.leave(self, self.paper, status)
+            if self.listing:
+                self.listing.release()
+            self.paper = self.listing = None
+
+    def attend(conn, peer):
+        try:
+            conn.settimeout(STRANGER_SECONDS)
+            conn.do_handshake()
+            Door(conn, peer, None)
+        except (OSError, ValueError, KeyError):
+            pass                # they went away, or never spoke TLS
+        finally:
+            places.leave(conn)
+            conn.close()
+
+    def listen(listener):
         while True:
             try:
-                conn, peer = await loop.sock_accept(listener)
+                plain, peer = listener.accept()
+                for option in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+                    plain.setsockopt(socket.SOL_SOCKET, option, SOCKET_BUFFER)
+                conn = context.wrap_socket(plain, server_side=True, do_handshake_on_connect=False)
             except OSError:
-                await asyncio.sleep(0.1)
+                time.sleep(0.05)
                 continue
-            address = peer[0].split("%")[0]
-            mine = inside.get(address, {})
-            if len(mine) >= ONE_ADDRESS:
+            places.enter(conn, peer[0].split("%")[0])
+            try:
+                threading.Thread(target=attend, args=(conn, peer), daemon=True).start()
+            except RuntimeError:        # no more threads for now
+                places.leave(conn)
                 conn.close()
-                continue
-            if sum(map(len, inside.values())) >= ALL_ADDRESSES:
-                # Full. Whoever has the most gives up the one that was silent longest.
-                most = max(inside.values(), key=len)
-                if len(most) <= len(mine) + 1:
-                    conn.close()
-                    continue
-                min(most, key=lambda task: most[task][0]).cancel()
-            conn.setblocking(False)
-            moved = [loop.time()]
-            # The entry before the task runs for the first time.
-            task = asyncio.ensure_future(connect(conn, address, moved))
-            inside.setdefault(address, {})[task] = moved
 
-    waiting = [asyncio.ensure_future(listen(x)) for x in listeners]
-    while True:
-        await asyncio.sleep(30)
-        for task, moved in [i for tasks in inside.values() for i in tasks.items()]:
-            if loop.time() - moved[0] > SILENT:
-                task.cancel()
-        for w in waiting:
-            if w.done():
-                w.result()
-
-
-def busy(h):
-    """Whether a restic is at work in any section. It holds a lock then."""
-    now = time.time()
-    with home(h) as fd:
-        for pid in known_ids():
-            with contextlib.suppress(OSError), folder("serve", pid, "repo", "locks", start=fd) as locks:
-                if any(s.st_mtime > now - LOCK_FRESH for s in sizes_in(locks).values()):
-                    return True
-    return False
+    for listener in listeners:
+        threading.Thread(target=listen, args=(listener,), daemon=True).start()
+    while os.waitpid(child, os.WNOHANG)[0] == 0:
+        time.sleep(1)
+        places.sweep()
+    raise Problem("rest-server has ended.")
 
 
 def after_review(h, trouble):
     """Let the running server know what the review has found."""
-    if not active(SERVER + ".service"):
-        return
-    try:
-        running = read_json(os.path.join(server_dir(), "server.json"))
+    if os.path.exists(os.path.join(server_dir(), "htpasswd")):
         refresh_passwords(good_partners()[0], [pid for pid, _ in trouble])
-    except (OSError, ValueError):
-        return
-    # The server counts what is removed as free, and here it is held. And it counts once,
-    # while something else on this machine can fill the disk as well.
-    spare = disk_spare(h)
-    full = used_by_all() > h["spaceBytes"] or spare == 0
-    # Starting again breaks off what the others are doing. Nobody gets to do that every
-    # minute by removing and storing the same things.
-    if 0 <= time.time() - running.get("at", 0) < (RECOUNT_EVERY if spare else 60):
-        return
-    if must_count_again(running["limit"] - size_limit(h), h["spaceBytes"], full, busy(h)):
-        systemctl("restart", "--no-block", SERVER + ".service")
+        with contextlib.suppress(OSError):          # the disk is gone
+            give_room(h)
 
 
 # ---- looking after it -------------------------------------------------------------------------
@@ -1778,43 +1974,19 @@ def alerts_for(h, p, st, now):
     if st.get("unusual"):
         add("unusual", "danger", "Unusual removal: %s. Ask your buddy whether that was them. Until you "
             "answer here, no removed file is dropped for good." % st["unusual"]["reason"])
-    if st.get("barred"):
-        add("barred", "danger", "Shut out: this buddy stored data where only small notes belong, which no backup "
-            "does. It was removed. Ask them what happened before you let them in again.")
-    if st.get("crowded"):
-        add("crowded", "danger", "Far more files than a backup needs. They can still restore, but nothing new is "
-            "accepted and removed files are not counted down. Ask your buddy, or unpair them.")
+    if st.get("files", 0) >= most_files(h):
+        add("files", "danger", "Far more files than a backup needs. They can still restore and clean up, but nothing "
+            "new is accepted until enough of the removed files are gone for good.")
     if st.get("ended"):
         add("ended", "warning", "Your buddy has ended the pairing. The stored data is still here.")
     elif now - (st.get("lastReceived") or p.get("created") or now) > h["staleDays"] * DAY:
         add("stale", "warning", "No new copy for more than %d days." % h["staleDays"])
     if over_limit(p, st):
-        add("over", "danger", "Over the limit for this buddy. They can still restore, but not back up or clean up "
-            "until you raise it.")
+        add("over", "danger", "Over the limit for this buddy. They can still restore and clean up, but not back "
+            "up until you raise it or enough of the removed files are gone for good.")
     if p["id"] in read_blocked():
         add("blocked", "danger", "Files cannot be put aside, so this buddy is not let in. The journal has the reason.")
     return out
-
-
-def quiet(h):
-    """Whether nothing happened to the disk since the last look that cannot wait for the
-    next. It only asks the file system, so a disk that sleeps goes on sleeping."""
-    path, now = os.path.join(RUN_DIR, "last-look.json"), time.time()
-    try:
-        disk = os.statvfs(home_of(h))
-    except OSError:
-        return False
-    seen = {"at": now, "free": disk.f_bavail * disk.f_frsize, "files": disk.f_files - disk.f_ffree}
-    try:
-        last = read_json(path)
-        if 0 <= now - last["at"] < WATCH_EVERY and last["free"] - seen["free"] < GIB and \
-                seen["files"] - last["files"] < 20_000:
-            return True
-    except (OSError, ValueError, KeyError, TypeError):
-        pass                # the first look
-    os.makedirs(RUN_DIR, mode=0o700, exist_ok=True)
-    write_json(path, seen)
-    return False
 
 
 def watch():
@@ -1822,10 +1994,6 @@ def watch():
     if not enabled():
         switch_off()
         return
-    with contextlib.suppress(Problem):
-        h = load_host()
-        if h and quiet(h):
-            return
     apply()
     h = load_host()
     if not h:
@@ -1839,11 +2007,9 @@ def watch():
     for p in partners:
         try:
             with home(h) as fd:
-                with folder("serve", p["id"], start=fd) as section:
-                    crowd = more_files_than(most_files(h), section)
-                new = crowd or has_notes(p, fd) or put_aside(p, fd)
+                new = has_notes(p, fd) or put_aside(p, fd)
             st = read_state(p["id"])
-            if new or p["id"] in blocked or st.get("crowded") or busy(h) or \
+            if new or p["id"] in blocked or \
                     not 0 <= now - st.get("reviewed", 0) < REVIEW_EVERY:
                 due.append(p)
         except (Problem, OSError):
@@ -2471,129 +2637,18 @@ def serve_relay(listener, where, section, ca):
     context = ssl.create_default_context(cadata=ca)
     context.minimum_version = ssl.TLSVersion.TLSv1_3
 
-    class Relay(http.server.BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
-        out = None
+    class Relay(PassOn):
+        def connect(self):
+            return http.client.HTTPSConnection(*where, timeout=300, context=context)
 
-        def log_message(self, *_args):
-            pass
-
-        def address_string(self):
-            return "restic"
-
-        def connection_out(self):
-            """The one of this restic connection, unless the other side has closed it."""
-            if self.out and self.out.sock and select.select([self.out.sock], [], [], 0)[0]:
-                self.out.close()
-            if not self.out or not self.out.sock:
-                self.out = http.client.HTTPSConnection(*where, timeout=300, context=context)
-            return self.out
-
-        def answer(self, status, text):
-            body = (text + "\n").encode()
-            self.close_connection = True
-            self.send_response(status)
-            self.send_header("Content-Type", "text/plain")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            if self.command != "HEAD":
-                self.wfile.write(body)
-
-        def body(self, left):
-            while left:
-                data = self.rfile.read(min(left, BLOCK))
-                if not data:
-                    raise OSError("restic went away")
-                left -= len(data)
-                yield data
-
-        def pieces(self):
-            """The same for a body whose length is not said before."""
-            while True:
-                size = self.rfile.readline(20)
-                if not re.fullmatch(rb"[0-9A-Fa-f]{1,15}\r\n", size):
-                    raise OSError("restic went away")
-                yield from self.body(int(size, 16))
-                if self.rfile.read(2) != b"\r\n":
-                    raise OSError("restic went away")
-                if int(size, 16) == 0:
-                    return
-
-        def pass_on(self):
+        def refusal(self, _length):
             if not self.path.startswith(section) or ".." in self.path:
-                return self.answer(403, "not the repository of this buddy")
-            length, coding = self.headers.get_all("Content-Length", []), self.headers.get_all("Transfer-Encoding", [])
-            if len(length) + len(coding) > 1 or any(c != "chunked" for c in coding) or \
-                    not all(re.fullmatch(r"[0-9]{1,18}", n) for n in length):
-                return self.answer(400, "the length is not clear")
-            begun = False
-            try:
-                out = self.connection_out()
-                out.putrequest(self.command, self.path, skip_accept_encoding=True)
-                for name in ("Authorization", "Accept", "Range", "Content-Type", "User-Agent"):
-                    if name in self.headers:
-                        out.putheader(name, self.headers[name])
-                if coding:
-                    out.putheader("Transfer-Encoding", "chunked")
-                elif length or self.command == "POST":
-                    out.putheader("Content-Length", length[0] if length else "0")
-                out.endheaders()
-                wanted = True
-                for data in self.pieces() if coding else self.body(int(length[0]) if length else 0):
-                    # A server that has no space says so and closes, without reading all of it.
-                    # restic would not look for an answer before it has sent everything.
-                    try:
-                        if wanted:
-                            out.send(b"%x\r\n%s\r\n" % (len(data), data) if coding else data)
-                    except (ConnectionError, ssl.SSLError):
-                        wanted = False
-                if coding and wanted:
-                    out.send(b"0\r\n\r\n")
-                res = out.getresponse()
-                if 300 <= res.status < 400:
-                    # Whoever keeps the copy has no reason to send restic anywhere.
-                    out.close()
-                    return self.answer(403, "the machine of the buddy answered with a redirect, which is refused")
-                begun = True
-                self.send_response(res.status)
-                if not wanted:
-                    self.close_connection = True
-                    self.send_header("Connection", "close")
-                size = res.getheader("Content-Length")
-                for name in ("Content-Type", "Content-Range", "Accept-Ranges"):
-                    if res.getheader(name):
-                        self.send_header(name, res.getheader(name))
-                has_body = self.command != "HEAD" and res.status not in (204, 304)
-                chunked = has_body and res.length is None
-                if chunked:
-                    self.send_header("Transfer-Encoding", "chunked")
-                elif size is not None and re.fullmatch(r"[0-9]{1,18}", size):
-                    self.send_header("Content-Length", size)
-                self.end_headers()
-                while has_body:
-                    data = res.read1(BLOCK)
-                    if not data:
-                        break
-                    self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data) if chunked else data)
-                if chunked:
-                    self.wfile.write(b"0\r\n\r\n")
-                elif has_body and res.length:
-                    raise OSError("the answer broke off")
-                res.read()
-            except (OSError, http.client.HTTPException, ValueError) as e:
-                if self.out:
-                    self.out.close()
-                self.close_connection = True
-                if not begun:
-                    self.answer(502, "%s does not answer: %s" % (where[0], e))
+                return 403, "not the repository of this buddy"
 
-        do_GET = do_HEAD = do_POST = do_DELETE = pass_on
-
-        def finish(self):
-            if self.out:
-                self.out.close()
-            with contextlib.suppress(OSError):
-                super().finish()
+        def bad_answer(self, res):
+            if 300 <= res.status < 400:
+                # Whoever keeps the copy has no reason to send restic anywhere.
+                return 403, "the machine of the buddy answered with a redirect, which is refused"
 
     class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         daemon_threads = True
@@ -2644,11 +2699,9 @@ def restore_removed(pid):
 def acknowledge(pid):
     with state(pid) as st:
         st.pop("unusual", None)
-        barred = st.pop("barred", None)
         st["seen"] = sorted(st.get("gone") or {})
-        st.pop("most", None)        # what is there now is what the next look compares with
-    if barred:
-        said(apply(), pid)
+        # What is there now is what the next look compares with.
+        st["most"] = {str(int(st.get("days", 0))): st["now"]} if "now" in st else {}
     return {}
 
 
@@ -2720,7 +2773,7 @@ def status():
             with home(h):
                 pass
             alerts = host_alerts(h)
-            if any(not p["paused"] for p in good_partners()[0]) and not (active(DOOR + ".socket") and active(SERVER + ".socket")):
+            if any(not p["paused"] for p in good_partners()[0]) and not active(SERVER + ".socket"):
                 alerts.append({"code": "closed", "level": "danger",
                                "text": "This machine does not listen for its buddies. The journal has the reason."})
     except Problem as e:
@@ -2758,7 +2811,7 @@ COMMANDS = {
     "acknowledge": (acknowledge, True, False), "remove": (forget_partner, True, True),
     # for the units
     "watch": (watch, False, False), "arrived": (arrived, False, False), "prepare": (prepare, False, False),
-    "serve": (serve, False, False), "door": (door, False, False), "stopped": (stopped, False, False),
+    "serve": (serve, False, False), "stopped": (stopped, False, False), "folders": (folders, False, False),
 }
 
 

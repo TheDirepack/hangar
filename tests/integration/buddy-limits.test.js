@@ -8,6 +8,7 @@ const fs = require('node:fs');
 const https = require('node:https');
 const net = require('node:net');
 const path = require('node:path');
+const tls = require('node:tls');
 const { DAY, addRepo, hosts, pair, restic, setUp, skip, snapshots } = require('./buddy-hosts.js');
 
 const MB = 1 << 20;
@@ -36,88 +37,127 @@ function two(k, s, extra) {
         return x;
     });
 }
-const later = (k) => {      // the server may start again only some time after its last start
-    const file = 'run/hangar-buddy-server/server.json';
-    if (fs.existsSync(k.at(file))) k.write(file, { ...k.json(file), at: 0 });
-};
-
-test('everything a buddy can write counts, and no restart gives the same space again', { skip }, () => hosts(async (k, s) => {
-    const [a, b] = two(k, s, { spaceBytes: 100 * MB });
+test('whatever one buddy does, another can back up within a limit of his own, and everyone can restore', { skip }, () => hosts(async (k, s) => {
+    const [a, b] = two(k, s, { spaceBytes: 200 * MB });
+    for (const x of [a, b]) k.buddy(['update', x.id], { limitBytes: 100 * MB });
+    fs.writeFileSync(s.at('src/f'), crypto.randomBytes(5 * MB));
+    for (const x of [a, b]) assert.equal(restic(s, x.repo, ['backup', s.at('src')]).status, 0);
     const c = client(a.repo), notes = client({ ...a.repo, url: a.repo.url.replace('/repo/', '/info/') });
-    let stored = 0;
-    for (let round = 0; round < 3; round++) {
-        for (const where of ['locks/', 'keys/', 'data/'])
-            for (let i = 0; i < 3; i++) {
-                const body = crypto.randomBytes(10 * MB);
-                if (await (where === 'keys/' ? notes : c).put(where, body) === 200) stored += body.length;
-            }
-        k.watch(); later(k); k.watch();
-        k.systemctl('restart', 'hangar-buddy-server.service');
+    const count = async (n, fn) => (await Promise.all(Array.from({ length: n }, fn))).filter((x) => x === 200).length;
+
+    // Nothing but small notes belongs into these two, and only a few.
+    const junk = crypto.randomBytes(10 * MB);
+    assert.deepEqual([await c.put('locks/', junk), await notes.put('keys/', junk)], [403, 403]);
+    assert.ok(await count(600, (_x, i) => c.put('locks/', Buffer.from('lock ' + i))) <= 500 + 16);
+    assert.ok(await count(20, (_x, i) => notes.put('keys/', Buffer.from('note ' + i))) <= 8 + 16);
+    // The same file many times at once, and gone again.
+    for (let i = 0; i < 12; i++) {
+        const body = crypto.randomBytes(MB);
+        await count(16, () => c.put('data/', body));
+        await c.ask('DELETE', 'data/' + sha(body));
     }
+    // Uploads that promise a lot and never come to their end, and lists nobody reads.
+    const head = (line, length) => line + ' HTTP/1.1\r\nHost: x\r\nAuthorization: Basic ' +
+        Buffer.from(a.repo.restUser + ':' + a.repo.restPassword).toString('base64') + '\r\n' + (length ? 'Content-Length: ' + length + '\r\n' : '') + '\r\n';
+    const held = Array.from({ length: 40 }, (_x, i) => {
+        const sock = tls.connect({ port: k.port, host: '127.0.0.1', rejectUnauthorized: false }, () =>
+            sock.write(i % 2 ? head('GET /anna/repo/data/') : head('POST /anna/repo/data/' + sha('x' + i), 90 * MB)));
+        return sock.on('error', () => {});
+    });
+    await new Promise((r) => setTimeout(r, 1000));
+
+    const works = (x) => {
+        const r = restic(s, x.repo, ['restore', 'latest', '--target', s.at('out-' + x.id)]);
+        assert.equal(r.status, 0, r.stderr);
+    };
+    fs.writeFileSync(s.at('src/g'), crypto.randomBytes(60 * MB));
+    const r = restic(s, b.repo, ['backup', s.at('src')]);
+    assert.equal(r.status, 0, r.stderr);
+    works(b);
+    held.forEach((x) => x.destroy());
+    // Locks that are none disturb nobody but the one they belong to.
+    for (let i = 0; i < 600; i++) await c.ask('DELETE', 'locks/' + sha('lock ' + i));
+    await new Promise((r) => setTimeout(r, 1500));
+
+    // Both now store until nothing is taken any more, down to the smallest file.
+    for (const x of [a, b]) {
+        const more = client(x.repo);
+        for (let size = 16 * MB; size >= 16;) if (await more.put('data/', crypto.randomBytes(size)) !== 200) size >>= 2;
+        more.end();
+        works(x);
+    }
+    k.buddy(['arrived']);
+    const status = k.buddy(['status']);
+    assert.ok(status.host.used <= 201 * MB, 'stored ' + status.host.used / MB + ' MB of 200');
+    for (const x of [a, b]) works(x);
+    assert.equal(k.calls().filter((x) => x[0] === 'restart').length, 0);
     c.end(); notes.end();
-    assert.ok(stored <= 101 * MB, 'one buddy stored ' + stored / MB + ' MB of 100');
-    assert.ok(codes(k, 'Anna').includes('barred'), 'nobody is told');
-    const p = k.buddy(['status']).partners;
-    const left = fs.readdirSync(k.at('place/hangar-buddy/serve/anna/repo/locks')).length +
-        fs.readdirSync(k.at('place/hangar-buddy/serve/anna/info/keys')).length;
-    assert.equal(left, 0, 'what does not belong there is still there');
-    // The other one goes on, and the first can be let in again.
-    assert.deepEqual([a, b].map((x) => s.buddy(['peer', x.repo.id]).reachable), [false, true]);
-    assert.deepEqual(p[1].alerts, []);
-    k.buddy(['acknowledge', a.id]);
-    assert.equal(s.buddy(['peer', a.repo.id]).reachable, true);
-    assert.ok(!codes(k, 'Anna').includes('barred'));
 }));
 
-test('a lock and a message are no reason to shut anybody out', { skip }, () => hosts(async (k, s) => {
+test('what the door has let in counts until it was looked at, and not twice', { skip }, () => hosts(async (k) => {
+    setUp(k);
+    const out = JSON.parse(k.python(`import os
+os.makedirs(m["server_dir"]() + "/serve", exist_ok=True)
+g = m["Room"].enter.__globals__
+def numbers(began, room, files=100, all=10**6): m["write_json"](m["server_dir"]() + "/room.json", {"room": all, "reserve": 0, "buddies":
+    {"anna": {"began": began, "room": room, "files": files}, "ben": {"began": began, "room": 10**6, "files": 100}}})
+r, out, now = m["Room"](), [], time.monotonic
+def put(who, path, size, status=200):
+    if not r.enter(path, who, size): return "no"
+    r.leave(path, path, status); return "yes"
+numbers(now(), 20000)
+out.append([put("anna", "/1", 4096), put("anna", "/2", 8000), put("anna", "/3", 8000)])        # 5120 + 9216 of 20000
+out.append([put("anna", "/4", 4000, 507), put("anna", "/4", 4000)])                           # refused behind the door: takes nothing
+numbers(now(), 6000)                                                                           # looked at
+out.append([put("anna", "/5", 4000), put("anna", "/6", 4000), put("nobody", "/7", 1)])
+numbers(0, 6000)
+out.append([put("anna", "/8", 4000)])                                                          # the look began before /5 came
+numbers(now(), 10**6, 1)
+out.append([put("anna", "/9", 1), put("anna", "/10", 1)])                                      # one more file
+numbers(now(), 10**6, 100, 12000)
+out.append([put("anna", "/11", 1), put("anna", "/12", 1), put("ben", "/13", 1)])               # the space of all
+g["os"].statvfs = lambda p: type("D", (), {"f_bavail": 1, "f_frsize": 100})
+numbers(now(), 10**6)
+out.append([put("ben", "/14", 1)])                                                             # the disk
+print(json.dumps(out))`));
+    assert.deepEqual(out, [['yes', 'yes', 'no'], ['yes', 'yes'], ['yes', 'no', 'no'], ['no'], ['yes', 'no'], ['yes', 'yes', 'no'], ['no']]);
+}));
+
+test('the end of a pairing is noticed by the timer, and what is a day old goes', { skip }, () => hosts(async (k, s) => {
     const [a] = two(k, s);
-    fs.writeFileSync(s.at('src/f'), 'x');
-    for (let i = 0; i < 20; i++) fs.writeFileSync(k.at('place/hangar-buddy/serve/anna/repo/locks/' + sha('l' + i)), 'x'.repeat(300));
+    const locks = k.at('place/hangar-buddy/serve/anna/repo/locks/');
+    for (const n of ['old', 'new']) fs.writeFileSync(locks + sha(n), 'x');
+    fs.utimesSync(locks + sha('old'), Date.now() / 1000 - 1.1 * DAY, Date.now() / 1000 - 1.1 * DAY);
     s.buddy(['leave', a.repo.id]);
-    k.watch();
+    k.buddy(['watch']);
     assert.deepEqual(codes(k, 'Anna'), ['ended']);
-    assert.equal(fs.readdirSync(k.at('place/hangar-buddy/serve/anna/repo/locks')).length, 20);
+    assert.deepEqual(fs.readdirSync(locks), [sha('new')]);
 }));
 
 test('small files count with what they take, and there is an end to their number', { skip }, () => hosts(async (k, s) => {
     const [a, b] = two(k, s, { spaceBytes: 200 * MB });
     fs.writeFileSync(s.at('src/f'), crypto.randomBytes(MB));
     assert.equal(restic(s, a.repo, ['backup', s.at('src')]).status, 0);
-    k.watch();
+    k.buddy(['watch']);
     const row = () => k.buddy(['status']).partners[0];
     const before = row().live;
     const c = client(a.repo);
     const flood = async (n, from, where) => (await Promise.all(small(n, from).map((x) => c.put(where, x)))).filter((x) => x === 200).length;
     assert.equal(await flood(600, 0, 'data/'), 600);
-    k.watch();
+    k.buddy(['watch']);
     assert.ok(row().live - before >= 600 * 1024, '600 files count as ' + (row().live - before) + ' bytes');
 
     k.write('etc/buddy/_host.json', { ...k.json('etc/buddy/_host.json'), maxFiles: 900 });
+    k.buddy(['arrived']);
     assert.deepEqual(codes(k, 'Anna'), []);
-    const used = row().live;
-    await flood(400, 1000, 'data/');
-    k.watch();
-    assert.deepEqual(codes(k, 'Anna'), ['crowded']);
-    assert.ok(row().live > used, 'what they take is not counted any more');
-    assert.equal(await flood(20, 2000, 'data/'), 0);
+    const stored = await flood(400, 1000, 'data/');
+    assert.ok(stored > 200 && stored < 300, stored + ' of 400 were stored');
+    k.buddy(['watch']);
+    assert.deepEqual(codes(k, 'Anna'), ['files']);
     const r = restic(s, a.repo, ['restore', 'latest', '--target', s.at('out')]);
     assert.equal(r.status, 0, r.stderr);
     assert.equal(restic(s, b.repo, ['backup', s.at('src')]).status, 0, 'the other one cannot back up');
-    // The folder for locks stays open for a restore, and is no way around it.
-    await flood(2100, 5000, 'locks/');
-    k.watch();
-    assert.deepEqual(codes(k, 'Anna').sort(), ['barred', 'crowded']);
     c.end();
-}));
-
-test('the owner hears of a disk that fills up before it is full, and its last part is not given away', { skip }, () => hosts(async (k, s) => {
-    pair(k, s);
-    const at = (free) => JSON.parse(k.python(`g = m["host_alerts"].__globals__
-g["disk_room"] = lambda h: (${free}, 1000)
-h = m["load_host"]()
-print(json.dumps([[a["code"] for a in m["host_alerts"](h)], g["disk_spare"](h), m["may_change"](h, m["load_partner"]("anna"), {})]))`));
-    assert.deepEqual([at(5000), at(1900), at(900), at(400)],
-        [[[], 4000, true], [['disk-low'], 900, true], [['disk-full'], 0, true], [['disk-full'], 0, false]]);
 }));
 
 test('a full place can still be thinned and restored from', { skip }, () => hosts(async (k, s) => {
@@ -133,7 +173,7 @@ test('a full place can still be thinned and restored from', { skip }, () => host
         s.at('etc/repos/' + repo.id + '.key'), '--cache-dir', s.at('cache'), 'backup', s.at('src')], { env: { ...s.env,
         RESTIC_REST_USERNAME: repo.restUser, RESTIC_REST_PASSWORD: repo.restPassword, RESTIC_CACERT: repo.caCertFile } });
     assert.notEqual(full.status, 0, 'more was stored than there is space');
-    k.watch(); later(k); k.watch();
+    k.buddy(['watch']);
     fs.rmSync(s.at('src/four'));
     const r = restic(s, repo, ['restore', 'latest', '--target', s.at('out')]);
     assert.equal(r.status, 0, r.stderr);
@@ -165,7 +205,7 @@ test('a file that was removed and stored again takes its space once', { skip }, 
     restic(s, repo, ['init']);
     fs.writeFileSync(s.at('src/f'), crypto.randomBytes(3 * MB));
     restic(s, repo, ['backup', s.at('src')]);
-    k.watch();
+    k.buddy(['watch']);
     const c = client(repo);
     const dir = k.at('place/hangar-buddy/serve/anna/repo/data');
     const files = fs.readdirSync(dir, { recursive: true }).filter((f) => f.length > 60);
@@ -176,7 +216,7 @@ test('a file that was removed and stored again takes its space once', { skip }, 
         assert.equal(await c.put('data/', body), 200);
     }
     c.end();
-    k.watch();
+    k.buddy(['watch']);
     for (const f of files) {
         const [live, held] = ['serve/anna/repo', 'held/anna'].map((d) => fs.statSync(k.at('place/hangar-buddy/' + d + '/data/' + f)));
         assert.equal(live.ino, held.ino, 'there are two of ' + f);
@@ -273,7 +313,7 @@ print(json.dumps({"alarm": r.alarm, "reason": (r.st.get("unusual") or {}).get("r
     })));
 });
 
-test('one address cannot take all places at the door', { skip }, () => hosts(async (k, s) => {
+test('nobody without a password keeps a buddy out, or takes a connection from one', { skip }, () => hosts(async (k, s) => {
     const { repo } = pair(k, s);
     addRepo(s, repo);
     const open = (address, n) => Promise.all(Array.from({ length: n }, () => new Promise((resolve) => {
@@ -281,17 +321,47 @@ test('one address cannot take all places at the door', { skip }, () => hosts(asy
         c.on('error', () => {}); c.on('close', () => { c.gone = true; }); c.on('connect', () => resolve(c));
     })));
     const wait = () => new Promise((r) => setTimeout(r, 1200));
-    const all = await open('127.0.0.2', 100);
+    const inside = client(repo);
+    assert.equal(await inside.ask('GET', 'locks/'), 200);
+    // From the address of the buddy too: everyone behind one router has the same.
+    const all = [...await open('127.0.0.2', 100), ...await open('127.0.0.1', 100)];
     await wait();
-    assert.equal(all.filter((c) => !c.gone).length, 64);
+    assert.equal(all.filter((c) => !c.gone).length, 32);
     assert.equal(s.buddy(['peer', repo.id]).reachable, true);
-    // As many addresses as it takes to fill it. Someone new still gets a place.
-    for (let i = 3; i < 20; i++) all.push(...await open('127.0.0.' + i, 64));
+    for (let i = 3; i < 60; i++) all.push(...await open('127.0.0.' + i, 16));
     await wait();
-    assert.ok(all.filter((c) => !c.gone).length > 1000);
+    const left = all.filter((c) => !c.gone).length;
+    assert.ok(left > 100 && left <= 128, left + ' strangers are connected');
     assert.equal(s.buddy(['peer', repo.id]).reachable, true);
+    assert.equal(await inside.ask('GET', 'locks/'), 200);
     assert.equal(restic(s, repo, ['init']).status, 0);
-    all.forEach((c) => c.destroy());
+    all.forEach((c) => c.destroy()); inside.end();
+}));
+
+test('the door lets nothing through but what restic asks for', { skip }, () => hosts(async (k, s) => {
+    const { repo } = pair(k, s);
+    addRepo(s, repo);
+    restic(s, repo, ['init']);
+    const port = k.port, login = (p = repo.restPassword) => 'Authorization: Basic ' + Buffer.from(repo.restUser + ':' + p).toString('base64') + '\r\n';
+    const ask = (line, more = login(), body = '') => new Promise((resolve) => {
+        let out = '';
+        const c = tls.connect({ port, host: '127.0.0.1', rejectUnauthorized: false }, () => c.write(line + ' HTTP/1.1\r\nHost: x\r\n' + more + '\r\n' + body));
+        const end = () => { clearTimeout(t); c.destroy(); resolve(out ? Number(out.slice(9, 12)) : 0); };
+        const t = setTimeout(end, 3000);
+        c.on('data', (d) => { out += d; end(); }); c.on('close', end); c.on('error', end);
+    });
+    const name = sha('x');
+    for (const [line, more, want, body] of [['GET /anna/repo/config', undefined, 200], ['GET /anna/repo/config', '', 401], ['GET /anna/repo/config', login('x'), 401],
+        ['GET /anna/repo/config', login() + 'X: ' + 'y'.repeat(20000) + '\r\n', 0], ['GET /' + 'y'.repeat(20000), undefined, 0],
+        ['GET /anna/repo/../repo/config', undefined, 403], ['GET /anna/repo/%2e%2e/info/config', undefined, 403],
+        ['GET /anna/repo/data/' + name.toUpperCase(), undefined, 403], ['GET /anna/info/keys/', undefined, 403], ['GET /anna/info/config', undefined, 200],
+        ['DELETE /anna/info/config', undefined, 403], ['DELETE /anna/repo/config', undefined, 403], ['DELETE /anna/repo/data/', undefined, 403],
+        ['POST /anna/info/config', login() + 'Content-Length: 1\r\n', 403, 'x'], ['PUT /anna/repo/config', undefined, 501],
+        ['POST /anna/repo/data/' + name, login() + 'Transfer-Encoding: chunked\r\n', 403, '1\r\nx\r\n0\r\n\r\n'],
+        ['POST /anna/repo/data/' + name, login() + 'Content-Length: 1\r\nTransfer-Encoding: chunked\r\n', 400, '1\r\nx\r\n0\r\n\r\n'],
+        ['POST /anna/repo/data/' + name, login() + 'Content-Length: 1\r\nContent-Length: 2\r\n', 400, 'xy'],
+        ['GET /pair/config', undefined, 401], ['GET /ben/repo/config', undefined, 401]])
+        assert.equal(await ask(line, more, body), want, line.slice(0, 60) + ' ' + String(more).slice(-50));
 }));
 
 test('a folder that others may write to is refused', { skip }, () => hosts(async (k) => {

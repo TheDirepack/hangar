@@ -235,7 +235,7 @@ c.request("${method}", u.path, body=b"x", headers={"Authorization": "Basic " + b
 print(c.getresponse().status)
 P`);
         equal(attack('POST', 'snapshots/' + before[0]), '403', 'overwriting a snapshot');
-        assert(['301', '307'].includes(attack('GET', '../other/config')), 'climbing out');
+        equal(attack('GET', '../other/config'), '403', 'climbing out');
         assert(attack('DELETE', 'config') !== '200', 'the config was removed');
         const all = restic('forget --prune --unsafe-allow-remove-all --host sender');
         assert(all.status === 0, all.stderr);
@@ -265,10 +265,11 @@ P`);
         [true, true, true, true, true], 'refusals');
         equal(inside(`touch ${base}/index/probe && rm ${base}/index/probe`), 0, 'its own folder');
         equal(sh('keeper', `nsenter -t ${pid} -n ip -o link | wc -l`), '1', 'networks besides none');
+        equal(sh('keeper', `nsenter -t ${pid} -m find /run /tmp /var -type s | wc -l`), '0', 'sockets it can see');
         // Root writes the password file. The server can read it, and not put another in its place.
         const dir = '/run/hangar-buddy-server';
         equal(sh('keeper', `stat -c '%U:%G %a' ${dir} ${dir}/*.*  ${dir}/htpasswd`).split('\n'),
-            ['root:hangar-buddy 750'].concat(Array(4).fill('root:hangar-buddy 640')), 'what the server reads');
+            ['root:hangar-buddy 750'].concat(Array(5).fill('root:hangar-buddy 640')), 'what the server reads');
         const account = (c) => on('keeper', `setpriv --reuid hangar-buddy --regid hangar-buddy --clear-groups sh -c '${c}'`).status;
         equal([account(`cat ${dir}/htpasswd`), account(`ln -sf /etc/shadow ${dir}/x`) !== 0, account(`mv ${dir}/htpasswd ${dir}/y`) !== 0],
             [0, true, true], 'what the account can do there');
@@ -311,20 +312,39 @@ import json; print(json.load(open("/etc/hangar/repos/buddy-keeper.json"))["restP
         await until('nothing of the relay is left', () => sh('sender', 'ls /run/hangar-buddy | grep relay- || true; pgrep -f "[r]elay buddy-keeper" || true') === '');
     });
 
-    await step('the door sees one folder and no network, and memory has an end', async () => {
-        helper('sender', 'peer buddy-keeper');
-        const pid = sh('keeper', 'systemctl show -p MainPID --value hangar-buddy-door.service');
-        equal(sh('keeper', `ps -o user:20= -p ${pid}`), 'hangar-buddy', 'account');
-        const inside = (c) => on('keeper', `nsenter -t ${pid} -m -n setpriv --reuid hangar-buddy --regid hangar-buddy --clear-groups sh -c '${c}'`).status;
-        equal([inside('ls /etc/hangar'), inside('ls /srv/*/hangar-buddy'), inside('touch /etc/x /run/x /var/x')].map((c) => c !== 0),
-            [true, true, true], 'refusals');
-        equal(sh('keeper', `nsenter -t ${pid} -m find / -xdev -type s; nsenter -t ${pid} -m find /run /tmp /var -type s`), '/run/hangar-buddy-door/server.sock', 'what it can connect to');
-        equal(sh('keeper', `nsenter -t ${pid} -n ip -o link | wc -l`), '1', 'networks besides none');
-        for (const u of ['door', 'server', 'arrived', 'watch'])
+    await step('memory has an end, and nobody gets the server to it', async () => {
+        for (const u of ['server', 'arrived', 'watch'])
             assert(Number(sh('keeper', `systemctl show -p MemoryMax --value hangar-buddy-${u}.service`)) < 2 ** 30, u + ' has no limit');
+        const pid = () => sh('keeper', 'systemctl show -p MainPID --value hangar-buddy-server.service');
+        helper('sender', 'peer buddy-keeper');
+        const server = pid();
+        // Many connections from four addresses that ask all the time and never read, half of
+        // them with the password.
+        sh('sender', 'for i in 21 22 23 24; do ip addr add 10.89.77.$i/24 dev eth0; done');
+        const flood = on('sender', `cat > /tmp/flood.py <<'P'
+import base64, json, os, socket, ssl, threading, time
+r = json.load(open("/etc/hangar/repos/buddy-keeper.json")); context = ssl._create_unverified_context(); sent = [0]
+login = "Authorization: Basic " + base64.b64encode((r["restUser"] + ":" + r["restPassword"]).encode()).decode() + "\\r\\n"
+def bad(address, line):
+    while True:
+        try:
+            c = socket.socket(); c.bind((address, 0)); c.settimeout(20); c.connect(("10.89.77.2", 28420)); c = context.wrap_socket(c)
+            while True: c.sendall(line * 500); sent[0] += 1
+        except OSError: time.sleep(0.2)
+for i in range(256):
+    line = "GET /lena/repo/config HTTP/1.1\\r\\nHost: x\\r\\n" + (login if i % 2 else "") + "\\r\\n"
+    threading.Thread(target=bad, args=("10.89.77.2%d" % (1 + i % 4), line.encode()), daemon=True).start()
+time.sleep(15); print(sent[0]); os._exit(0)
+P
+python3 /tmp/flood.py & sleep 10; ${HELPER} peer buddy-keeper; wait`);
+        equal(pid(), server, 'the server after the flood');
+        assert(/"reachable": true/.test(flood.stdout), flood.stdout + flood.stderr);
+        const most = Number(sh('keeper', 'systemctl show -p MemoryPeak --value hangar-buddy-server.service'));
+        console.log(`      (at most ${most >> 20} MB)`);
+        sh('sender', 'for i in 21 22 23 24; do ip addr del 10.89.77.$i/24 dev eth0; done');
     });
 
-    await step('data where only locks belong: shut out, said on the screen, and let in again there', async () => {
+    await step('nothing but locks where they belong, and an end to the number of files', async () => {
         const put = (name, size) => sh('sender', `python3 - <<'P'
 import base64, hashlib, http.client, json, os, ssl, urllib.parse
 r = json.load(open("/etc/hangar/repos/buddy-keeper.json")); u = urllib.parse.urlparse(r["url"]); body = os.urandom(${size})
@@ -332,26 +352,21 @@ c = http.client.HTTPSConnection(u.hostname, u.port, context=ssl.create_default_c
 c.request("POST", u.path + "${name}/" + hashlib.sha256(body).hexdigest(), body=body, headers={"Authorization": "Basic " + base64.b64encode((r["restUser"] + ":" + r["restPassword"]).encode()).decode()})
 print(c.getresponse().status)
 P`);
-        equal(put('locks', 20 << 20), '200', 'the upload');
-        sh('keeper', HELPER + ' arrived');
-        equal(helper('sender', 'peer buddy-keeper').reachable, false, 'reachable');
-        await tab(k, 'Buddy');
-        await k.locator('#hangar-buddy button:has-text("Refresh")').click();
-        await k.locator('#hangar-buddy button:text-is("Let them in again")').click();
-        await until('they are in again', () => helper('sender', 'peer buddy-keeper').reachable === true);
-        equal(sh('keeper', 'ls "/srv/my buddies/hangar-buddy/serve/lena/repo/locks"'), '', 'what is left there');
-        equal(snapshots(), before, 'snapshots');
-        // Too many files: with the real owners, nothing new gets in and a restore still works.
+        equal([put('locks', 20 << 20), put('data', 1000)], ['403', '200'], 'uploads');
         const limit = (n) => sh('keeper', `python3 - <<'P'
 import json; p = "/etc/hangar/buddy/_host.json"; h = json.load(open(p)); h["maxFiles"] = ${n}; json.dump(h, open(p, "w"))
 P
 ${HELPER} arrived`);
         limit(10);
-        assert(put('data', 1000) !== '200', 'a file was accepted');
+        equal(put('data', 1000), '507', 'a file too many');
         const r = restic('restore latest --target /srv/crowded');
         assert(r.status === 0, r.stderr);
+        await tab(k, 'Buddy');
+        await k.locator('#hangar-buddy button:has-text("Refresh")').click();
+        await k.locator('#hangar-buddy .alert:has-text("Far more files")').waitFor();
         limit('None');
         equal(put('data', 1000), '200', 'a file afterwards');
+        equal(snapshots(), before, 'snapshots');
     });
 
     await step('a code nobody uses ends by itself, with everything that was there for it', async () => {

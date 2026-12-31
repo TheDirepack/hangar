@@ -121,21 +121,19 @@ test('a removal takes effect after the days this machine has counted, not after 
         assert.equal(restic(s, got.repo, ['check', '--read-data']).status, 0);
     }));
 
-test('the space is shared, counts what is held, and is never the number that means no limit', { skip }, () =>
-    hosts(async (k, s) => {
-        pair(k, s, { name: 'Anna', spaceBytes: 1 << 30 });
-        pair(k, s, { name: 'Ben' });
-        const limit = (states, space) => Number(k.python(`h = m["load_host"](); h["spaceBytes"] = ${space}
-for pid, st in ${JSON.stringify(states)}.items():
-    with m["state"](pid) as x: x.update(st)
-print(m["size_limit"](h))`));
-        const none = { live: 0, held: 0 };
-        const base = limit({ anna: none, ben: none }, 1 << 30);
-        assert.equal(limit({ anna: { live: 0, held: 300 << 20 }, ben: { live: 0, held: 400 << 20 } }, 1 << 30), base - (700 << 20));
-        assert.ok(limit({ anna: { live: 0, held: 1 << 30 }, ben: none }, 100 << 20) > 0);
-    }));
+test('the space is shared, and counts what is held', { skip }, () => hosts(async (k, s) => {
+    pair(k, s, { name: 'Anna', spaceBytes: 1 << 30 });
+    pair(k, s, { name: 'Ben' });
+    k.buddy(['update', 'ben'], { limitBytes: 500 << 20 });
+    k.python(`for pid, live, held in ("anna", 5000, 300 << 20), ("ben", 0, 400 << 20):
+    with m["state"](pid) as x: x.update(live=live, held=held, other=0, files=7)
+m["give_room"](m["load_host"]())`);
+    const r = k.json('run/hangar-buddy-server/room.json');
+    assert.deepEqual([r.room, r.buddies.ben.room, r.buddies.ben.files], [(324 << 20) - 5000, 100 << 20, 50000 - 7]);
+    assert.ok(r.buddies.anna.room > r.room);
+}));
 
-test('over a limit of their own a buddy can restore and nothing else, and the others go on', { skip }, () => hosts(async (k, s) => {
+test('over a limit of their own a buddy can restore and clean up, and the others go on', { skip }, () => hosts(async (k, s) => {
     const a = pair(k, s, { name: 'Anna' });
     addRepo(s, a.repo);
     restic(s, a.repo, ['init']);
@@ -154,14 +152,14 @@ test('over a limit of their own a buddy can restore and nothing else, and the ot
     assert.deepEqual(k.buddy(['status']).partners[0].alerts.map((x) => x.code), ['over']);
     assert.deepEqual([await upload(a), await upload(b)], [false, 200]);
     const [snap] = snapshots(s, a.repo);
-    assert.notEqual(await request(s, a.repo, 'DELETE', a.repo.url + 'snapshots/' + snap.id), 200);
     const r = restic(s, a.repo, ['restore', 'latest', '--target', s.at('out')]);
     assert.equal(r.status, 0, r.stderr);
     assert.ok(fs.readFileSync(path.join(s.at('out'), s.at('src/big'))).equals(fs.readFileSync(s.at('src/big'))));
+    assert.equal(await request(s, a.repo, 'DELETE', a.repo.url + 'snapshots/' + snap.id), 200);
     // Nobody is shut out, so nothing has to start again either.
     const restarts = () => k.calls().filter((c) => c[0] === 'restart').length;
     const before = restarts();
-    k.watch(); k.watch();
+    k.buddy(['watch']); k.buddy(['watch']);
     assert.equal(restarts(), before);
     k.buddy(['update', a.id], { limitBytes: null });
     assert.deepEqual([over()[0], await upload(a)], [[true, false, true], 200]);
@@ -177,39 +175,12 @@ test('someone who is not let in does not make the server start again every ten m
     look(k);
     assert.equal(s.buddy(['peer', repo.id]).reachable, false);
     const before = restarts();
-    k.watch(); k.watch();
+    k.buddy(['watch']); k.buddy(['watch']);
     assert.equal(restarts(), before);
     fs.renameSync(k.at('gone'), k.at('place/hangar-buddy/serve/' + id + '/info/keys'));
-    k.watch();
+    k.buddy(['watch']);
     assert.equal(s.buddy(['peer', repo.id]).reachable, true, 'they stay outside after the fault is gone');
 }));
-
-test('the server counts again in the middle of someone\'s work only when the space or the disk is used up', { skip }, () =>
-    hosts(async (k, s) => {
-        const G = 2 ** 30;
-        const again = (...a) => k.python(`print(m["must_count_again"](${a.map((x) => x === true ? 'True' : x === false ? 'False' : x)}))`).trim() === 'True';
-        // excess, space, full, working
-        assert.deepEqual([again(2 * G, 100 * G, false, true), again(2 * G, 100 * G, false, false), again(G / 2, 100 * G, false, false),
-            again(-2 * G, 100 * G, false, false), again(-2 * G, 100 * G, true, true)], [false, true, false, true, false]);
-        assert.deepEqual([again(G / 2, 100 * G, true, true), again(1000, 100 * G, true, true)], [true, false]);
-
-        // The same with a running server, a restic at work, and a disk something else has filled.
-        const { repo, id } = pair(k, s, { spaceBytes: 2 * G });
-        addRepo(s, repo);
-        assert.equal(s.buddy(['peer', repo.id]).reachable, true);
-        fs.writeFileSync(k.at('place/hangar-buddy/serve/' + id + '/repo/locks/' + 'a'.repeat(64)), '');
-        // Not again right after it has started.
-        const file = 'run/hangar-buddy-server/server.json';
-        k.write(file, { ...k.json(file), at: Date.now() / 1000 - 3600 });
-        const restarts = (disk) => JSON.parse(k.python(`calls = []
-g = m["after_review"].__globals__
-g["systemctl"] = lambda *a, **kw: calls.append(a[0])
-g["active"] = lambda unit: True
-g["disk_spare"] = lambda h: ${disk}
-m["after_review"](m["load_host"](), [])
-print(json.dumps(calls))`));
-        assert.deepEqual([restarts(50 * G), restarts(0)], [[], ['restart']]);
-    }));
 
 test('what the server reads is in a folder of root, and gone when it stops', { skip }, () => hosts(async (k, s) => {
     const { repo } = pair(k, s);
@@ -218,7 +189,7 @@ test('what the server reads is in a folder of root, and gone when it stops', { s
     const dir = k.at('run/hangar-buddy-server');
     const files = () => fs.readdirSync(dir).filter((f) => f !== 'serve').sort();
     assert.equal((fs.statSync(dir).mode & 0o777).toString(8), '750');
-    assert.deepEqual(files(), ['cert.pem', 'htpasswd', 'key.pem', 'server.json']);
+    assert.deepEqual(files(), ['blocked.json', 'cert.pem', 'htpasswd', 'key.pem', 'room.json']);
     for (const f of files()) assert.equal((fs.statSync(path.join(dir, f)).mode & 0o777).toString(8), '640');
     // systemd gives a RuntimeDirectory= to the account, whoever it belonged to before.
     assert.doesNotMatch(fs.readFileSync(k.at('units/hangar-buddy-server.service'), 'utf8'), /RuntimeDirectory/);

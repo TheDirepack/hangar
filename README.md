@@ -239,8 +239,11 @@ Choose a folder that only root can change, also further up: Hangar refuses one t
 may write to, because they could take the copies away.
 
 The space is shared. To keep one buddy from using all of it, give them a limit under
-**Edit**. Over that limit they can still restore, but not back up or clean up until you
-raise it.
+**Edit**. Over that limit they can still restore and clean up, but not back up. What they clean
+up counts until its hold period is over.
+
+If the limits of all buddies together are not more than the space, nobody can take
+anything from another.
 
 The form proposes the address of your VPN if there is one, and otherwise that of the LAN.
 The first copy can be made at home: choose both, back up, and move the machine. If an address changes, edit it under **Space** there and in
@@ -260,17 +263,15 @@ password nobody can help you, your buddy included.
 | **The one who keeps the copy is curious**, or their machine is broken into | They have encrypted data and no key. They do see how much there is and when it arrives, and restic stores the user name, the host name and the date with each repository password. They can try passwords for as long as they like, so choose a long random one, or let Hangar generate it. They can still delete the copy, so this does not replace a local backup. |
 | … and puts an older state of the copy in its place | restic cannot tell that from the newest one. After each backup with a retention Hangar looks for the snapshot of the backup before, and says so when it is not there. |
 | … or wants to use restic to get at your network | restic runs as root and would follow a redirect to any address. So it reaches a buddy only through a small relay without rights, which connects to that one machine, checks its certificate and passes no redirect on. A command that goes past the relay does not work. |
-| **Buddies fill the disk** | One limit for all together. It counts what is held and what each file takes on the disk, however small, in every folder a buddy can write to. The number of files has a limit too. The last 2% of a disk, or the last GiB, are not given away, and Hangar warns before that. A buddy who stores data where only locks belong is shut out until you let them in again; the others go on. |
-| **The server program has a hole** | It is restic's own [rest-server](https://github.com/restic/rest-server), with an account of its own and no network besides the connections it is handed. Taken over, it could still change a file it holds open since the upload, but no other stored file, nor write anywhere else. It does not see home folders, Hangar's settings or what is put aside. What it removes comes back with **Put back**. In front of it is a small process of Hangar, with the same account and no way to anywhere else, that hands connections on without looking at them. |
+| **Buddies fill the disk** | One limit for all together, and one for each buddy if you want. Before anything is stored, Hangar compares it with what is really taken on the disk, also by many small files and by what is held. The number of files has a limit too. The last 2% of a disk, or the last GiB, are not given away, and Hangar warns before that. There is always room for the locks that a restore needs. |
+| **The server program has a hole** | It is restic's own [rest-server](https://github.com/restic/rest-server), with an account of its own and no network besides the connections it is handed. Taken over, it could still change a file it holds open since the upload, but no other stored file, nor write anywhere else. It does not see home folders, Hangar's settings or what is put aside. What it removes comes back with **Put back**. In front of it is a small door of Hangar, with the same account. It ends the encryption of the connection, checks the password, lets through only what restic asks for, and decides whether there is room. rest-server checks the password again. |
 | **Someone poses as the other machine** | Only its own certificate is accepted. Nothing is sent to anyone else, no password either. |
 | **Someone reads the code** | A second use cancels the pairing, and the digits would not be the same. The certificate in the code is checked before anything is sent. |
 
 What it does not do: if nobody notices for longer than the hold period, removed
 snapshots are gone. A file that was removed within seconds of its arrival may not have
-been put aside yet. One buddy without a limit can use up the shared space. An address
-can have 64 connections at a time, so one machine cannot keep the port busy, but someone
-with many addresses in your private network can. Both delay backups and touch none.
-The rescue image has no relay: started from it, restic talks to the buddy directly.
+been put aside yet. One buddy without a limit can use up the shared space, which delays the
+backups of the others and touches none of their copies.
 
 ### Who cleans up, and when
 

@@ -146,7 +146,11 @@ test('the exit code of restic stays, and a stop still removes its lock', { skip 
     const c = command(s, repo, 'backup', { paths: [s.at('src')], limitUpload: 4000 });
     const child = spawn(c.argv[0], c.argv.slice(1), { env: c.env, stdio: 'ignore', detached: true });
     const end = new Promise((r) => child.on('exit', (code, signal) => r([code, signal])));
-    await until('it holds a lock', () => locks() === 1);
+    // Not as soon as there is one: a restic that is stopped before it has the answer of the
+    // server does not know that it has a lock, with a relay or without.
+    const data = k.at('place/hangar-buddy/serve/anna/repo/data');
+    await until('it holds a lock and works', () => fs.readdirSync(data, { recursive: true }).some((f) => /[0-9a-f]{64}$/.test(f)));
+    assert.equal(locks(), 1);
     process.kill(-child.pid, 'SIGTERM');
     assert.deepEqual(await end, [130, null]);
     assert.equal(locks(), 0, 'the lock is still there');

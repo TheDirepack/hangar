@@ -52,12 +52,6 @@ class Host {
         assert.equal(r.status, 0, args.join(' ') + ': ' + r.stderr);
         return r.stdout ? JSON.parse(r.stdout) : null;
     }
-    // The timer runs every minute, and most of the time finds that nothing has changed. This
-    // is the visit after ten minutes.
-    watch() {
-        fs.rmSync(this.at('run/helper/last-look.json'), { force: true });
-        this.buddy(['watch']);
-    }
     refused(args, pattern, input) {
         const r = this.raw(args, input);
         assert.equal(r.status, 1, args.join(' ') + ' was accepted');
@@ -131,7 +125,6 @@ async function hosts(fn, on) {
     const sender = new Host(root, 'sender', on);
     try { await fn(keeper, sender); } finally {
         keeper.stop();
-        spawnSync('chmod', ['-R', 'u+w', root]);        // the folders of someone who may change nothing
         fs.rmSync(root, { recursive: true, force: true });
     }
 }
